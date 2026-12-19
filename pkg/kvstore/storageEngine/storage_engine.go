@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // StorageEngine represents the main database engine handling all key-value operations.
@@ -33,6 +34,8 @@ type StorageEngine struct {
 	mu         sync.RWMutex // guards active, immutables, nextSeq, nextFileNumber
 	flushMu    sync.Mutex   // serializes flushes, so SSTables reach L0 oldest first
 	compacting atomic.Bool  // serializes Compact; allows concurrent Flush calls
+
+	compactQueued atomic.Bool // a goroutine is waiting to check the levels again
 
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
@@ -495,15 +498,16 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 		}
 	}
 
-	// Snapshot SST metadata under sstables read lock, then open files without it.
+	// Open the files under the sstables read lock, so a compaction cannot delete
+	// one first. Once open, a file stays readable even after it is deleted.
 	e.sstables.mu.RLock()
+	defer e.sstables.mu.RUnlock()
 	var sstPtrs []*sst
 	for _, lvl := range e.sstables.levels {
 		for _, s := range lvl.sstList {
 			sstPtrs = append(sstPtrs, s)
 		}
 	}
-	e.sstables.mu.RUnlock()
 
 	allSsts := make([]*sstIter, 0, len(sstPtrs))
 	for _, s := range sstPtrs {
@@ -680,25 +684,63 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 	// Step 3: Delete the WAL file (no lock needed; nothing appends to it anymore)
 	_ = os.Remove(ml.wal.path())
 
-	// Step 4: Check if L0 is over capacity and trigger background compaction
-	e.sstables.mu.RLock()
-	shouldCompact := e.sstables.levels[0].sizeBytes >= e.sstables.levels[0].capacityBytes
-	var compactSrc *sst
-	if shouldCompact && len(e.sstables.levels[0].sstList) > 0 {
-		compactSrc = e.sstables.levels[0].sstList[0]
-	}
-	e.sstables.mu.RUnlock()
-
-	if compactSrc != nil {
-		go func() { _ = e.compact(compactSrc) }()
-	}
-
 	e.flushRuns.Add(1)
+
+	// Step 4: Compact in the background if a level is now over capacity
+	go e.compactLevels()
 
 	return nil
 }
 
+// compactLevels compacts until no level is over capacity.
+func (e *StorageEngine) compactLevels() {
+	for {
+		src := e.nextCompaction()
+		if src == nil {
+			return
+		}
+		ran, err := e.tryCompact(src)
+		if err != nil {
+			log.Printf("compaction error: level %d, filenum %d: %v", src.level, src.filenum, err)
+			return // retried after the next flush
+		}
+		if !ran {
+			e.compactLater()
+			return
+		}
+	}
+}
+
+// nextCompaction picks an SSTable from the first level over capacity, or returns
+// nil if none is. In level 0 that is the oldest one.
+func (e *StorageEngine) nextCompaction() *sst {
+	e.sstables.mu.RLock()
+	defer e.sstables.mu.RUnlock()
+	for _, l := range e.sstables.levels {
+		if l.sizeBytes >= l.capacityBytes && len(l.sstList) > 0 {
+			return l.sstList[0]
+		}
+	}
+	return nil
+}
+
+// compactLater checks the levels again once the running compaction ends. One
+// waiter is enough, however many triggers arrive meanwhile.
+func (e *StorageEngine) compactLater() {
+	if !e.compactQueued.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for e.compacting.Load() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		e.compactQueued.Store(false)
+		e.compactLevels()
+	}()
+}
+
 // compact merges an SSTable with overlapping SSTables from the next level to reclaim space and order data.
+// If another compaction is running it returns at once, and the levels are checked again afterwards.
 //
 // Parameters:
 //   - srcSst (*sst): The SSTable to compact into the next level.
@@ -710,18 +752,34 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 //   - ErrLvlNotFound: Thrown if the source SSTable's level doesn't exist.
 //   - Throws errors for I/O issues during file opening, reading, or writing.
 func (e *StorageEngine) compact(srcSst *sst) error {
-	// Serialization guard: only one compaction at a time
+	ran, err := e.tryCompact(srcSst)
+	if !ran {
+		e.compactLater()
+	}
+	return err
+}
+
+// tryCompact runs one compaction, or reports ran=false if another is in progress.
+func (e *StorageEngine) tryCompact(srcSst *sst) (ran bool, err error) {
 	if !e.compacting.CompareAndSwap(false, true) {
-		return nil
+		return false, nil
 	}
 	defer e.compacting.Store(false)
+	return true, e.mergeDown(srcSst)
+}
 
+// mergeDown does the work of compact. Only one may run at a time.
+func (e *StorageEngine) mergeDown(srcSst *sst) error {
 	// Step 1: Snapshot metadata under a brief exclusive lock
 	e.sstables.mu.Lock()
 	lvlIdx := srcSst.level
 	if lvlIdx >= len(e.sstables.levels) {
 		e.sstables.mu.Unlock()
 		return ErrLvlNotFound
+	}
+	if !slices.Contains(e.sstables.levels[lvlIdx].sstList, srcSst) {
+		e.sstables.mu.Unlock()
+		return nil // an earlier compaction already merged it
 	}
 	if lvlIdx+1 >= len(e.sstables.levels) {
 		curCapacity := e.sstables.levels[lvlIdx].capacityBytes
@@ -761,12 +819,17 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 
 		err := out.compact(src, isLastLevel)
 		if err == ErrCompactionDone {
-			newSsts = append(newSsts, out)
+			if out.index != nil { // nil when no entries were left to write
+				newSsts = append(newSsts, out)
+			}
 			break
 		} else if err == ErrCompactionFull {
 			newSsts = append(newSsts, out)
 			continue
 		} else {
+			for _, s := range newSsts {
+				os.Remove(s.path())
+			}
 			return err
 		}
 	}
@@ -797,11 +860,6 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 		}
 	}
 
-	shouldCompactNext := nextLvl.sizeBytes >= nextLvl.capacityBytes
-	var nextSrc *sst
-	if shouldCompactNext && len(nextLvl.sstList) > 0 {
-		nextSrc = nextLvl.sstList[0]
-	}
 	e.sstables.mu.Unlock()
 
 	// Release read locks and files before taking write locks for deletion
@@ -814,11 +872,6 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 		s.mu.Lock()
 		os.Remove(s.path())
 		s.mu.Unlock()
-	}
-
-	// Step 5: Cascade compaction to the next level if it's now over capacity
-	if nextSrc != nil {
-		go func() { _ = e.compact(nextSrc) }()
 	}
 
 	e.compactionRuns.Add(1)

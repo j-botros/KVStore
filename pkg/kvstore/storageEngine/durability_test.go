@@ -3,6 +3,7 @@ package storageengine
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -149,4 +150,93 @@ func TestFlush_FailureIsRetried(t *testing.T) {
 		t.Errorf("after retry: %d frozen memtables, %d SSTs; want 0 and 1", len(e.immutables), len(e.sstables.levels[0].sstList))
 	}
 	assertValue(t, e, "k", "v")
+}
+
+/* ====================================================================================
+	COMPACTION
+==================================================================================== */
+
+// Merging into several overlapping SSTables must keep every entry of each.
+func TestCompaction_KeepsEveryEntryOfEveryOverlappingSst(t *testing.T) {
+	e := newTestEngineWithCapacity(t, 100) // a few entries per output SST
+	want := map[string]string{}
+	for i := 0; i < 20; i++ {
+		k := fmt.Sprintf("k%02d", i)
+		want[k] = "old"
+		mustPut(t, e, k, "old")
+	}
+	toL1(t, e)
+	if n := len(e.sstables.levels[1].sstList); n < 3 {
+		t.Fatalf("setup: L1 has %d SSTs, want at least 3", n)
+	}
+	for _, k := range []string{"k00", "k19"} { // overlaps all of L1
+		want[k] = "new"
+		mustPut(t, e, k, "new")
+	}
+	toL1(t, e)
+	for k, v := range want {
+		assertValue(t, e, k, v)
+	}
+}
+
+// When every entry is a pruned tombstone there is nothing to write, and the
+// merge must not leave an empty SSTable behind (it crashed the next compaction).
+func TestCompaction_AllTombstonesLeavesNoFile(t *testing.T) {
+	e := newTestEngine(t)
+	mustPut(t, e, "a", "1")
+	toL1(t, e)
+	if err := e.Delete("a"); err != nil {
+		t.Fatal(err)
+	}
+	toL1(t, e)
+	if n := len(e.sstables.levels[1].sstList); n != 0 {
+		t.Errorf("L1 has %d SSTs, want 0", n)
+	}
+	files, _ := filepath.Glob(filepath.Join(e.dir, "sstables", "*", "*"))
+	if len(files) != 0 {
+		t.Errorf("files left: %v, want none", files)
+	}
+	assertAbsent(t, e, "a")
+}
+
+// A corrupt input must fail the compaction, not be treated as its end: the old
+// files are deleted afterwards, which would lose everything past the bad entry.
+func TestCompaction_CorruptInputFailsAndKeepsInputs(t *testing.T) {
+	for _, level := range []int{0, 1} {
+		t.Run(fmt.Sprintf("level %d", level), func(t *testing.T) {
+			e := newTestEngine(t)
+			for _, k := range []string{"a", "b", "c"} {
+				mustPut(t, e, k, "old")
+			}
+			toL1(t, e)
+			for _, k := range []string{"a", "b", "c"} {
+				mustPut(t, e, k, "new")
+			}
+			if err := e.flush(); err != nil {
+				t.Fatal(err)
+			}
+			src := e.sstables.levels[0].sstList[0]
+			bad := e.sstables.levels[level].sstList[0]
+			f, err := os.OpenFile(bad.path(), os.O_RDWR, 0644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			entryLen := int64(entrySizeBytes("a", []byte("old")))
+			if _, err := f.WriteAt([]byte{0xFF}, entryLen+18); err != nil { // value of the second entry
+				t.Fatal(err)
+			}
+
+			if err := e.compact(src); !errors.Is(err, ErrBadData) {
+				t.Fatalf("compact err = %v, want ErrBadData", err)
+			}
+			if len(e.sstables.levels[0].sstList) != 1 || len(e.sstables.levels[1].sstList) != 1 {
+				t.Error("a failed compaction changed the levels")
+			}
+			files, _ := filepath.Glob(filepath.Join(e.dir, "sstables", "*", "*.sst"))
+			if len(files) != 2 {
+				t.Errorf("files = %v, want the 2 inputs", files)
+			}
+		})
+	}
 }

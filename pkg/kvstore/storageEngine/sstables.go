@@ -81,6 +81,15 @@ func (l *level) sortByStartKey() {
 	})
 }
 
+// sortByAge sorts the level from oldest to newest data. Level 0 must keep this
+// order: its SSTables overlap, and compacting a newer one before an older one
+// would leave the stale value on top.
+func (l *level) sortByAge() {
+	sort.Slice(l.sstList, func(i, j int) bool {
+		return l.sstList[i].lastSeq < l.sstList[j].lastSeq
+	})
+}
+
 // sstables represents the manager for all Sorted String Tables (SSTables) in the LSM tree.
 // It is used in the storage engine to handle reads from disk, flushes from the memtable, and background compactions.
 type sstables struct {
@@ -132,9 +141,13 @@ func newSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc3
 //   - ErrKeyNotFound: Thrown when the key does not exist or has a tombstone in the SSTables.
 //   - Other errors from underlying file reads or searches.
 func (sstables *sstables) get(key string) (value []byte, err error) {
-	// Step 1: snapshot candidate SST pointers under a brief read lock.
-	// Holding the lock only for pointer copies, not for any disk I/O.
+	// Hold the read lock for the whole lookup. A compaction needs the write lock
+	// to retire its inputs and deletes their files only after that, so no file
+	// chosen here can disappear before it is read.
 	sstables.mu.RLock()
+	defer sstables.mu.RUnlock()
+
+	// Step 1: collect the SSTs whose key range covers the target.
 
 	// Level 0: SSTs may overlap — collect all whose key range covers the target.
 	var l0Candidates []*sst
@@ -155,16 +168,13 @@ func (sstables *sstables) get(key string) (value []byte, err error) {
 		}
 	}
 
-	sstables.mu.RUnlock()
-
 	// Step 2: read each candidate file individually under its own per-SST lock
 
 	// Level 0: search all candidates and pick the entry with the highest seq.
-	seq := uint64(0)
-	tombstone := false
+	var newest *entry
 	for _, s := range l0Candidates {
 		s.mu.RLock()
-		entry, err := s.search(key)
+		found, err := s.search(key)
 		s.mu.RUnlock()
 
 		if err == ErrKeyNotFound {
@@ -173,17 +183,16 @@ func (sstables *sstables) get(key string) (value []byte, err error) {
 			return nil, err
 		}
 
-		if entry.seq >= seq {
-			seq = entry.seq
-			value = entry.value
-			tombstone = entry.tombstone
+		if newest == nil || found.seq >= newest.seq {
+			newest = found
 		}
 	}
 
-	if tombstone {
-		return nil, ErrKeyNotFound
-	} else if value != nil {
-		return value, nil
+	if newest != nil {
+		if newest.tombstone {
+			return nil, ErrKeyNotFound
+		}
+		return newest.value, nil
 	}
 
 	// Level 1+: first match wins.
@@ -859,46 +868,35 @@ func (src *compactionSrc) openOverlap(i int) error {
 	return nil
 }
 
-// nextOverlapEntry reads the next entry from the current overlap SST.
-// When it is exhausted, it transparently advances to the next overlap SST.
-// Returns nil when all overlap SSTs are exhausted.
-//
-// Parameters:
-//   - None
-//
-// Returns:
-//   - *entry: The next entry from the overlapping SSTables, or nil if none are left.
-//
-// Errors:
-//   - None (errors during file reading may lead to exhausting the current overlap prematurely).
-func (src *compactionSrc) nextOverlapEntry() *entry {
-	e, err := readEntry(src.overlapRdr, src.crcTable)
-	if err == nil {
-		return e
+// nextSrc loads the next entry of Stream A, or nil at its end.
+func (src *compactionSrc) nextSrc() error {
+	e, err := readEntry(src.srcRdr, src.crcTable)
+	if err != nil && err != ErrEntryNotFound {
+		return fmt.Errorf("compaction: read %s: %w", src.srcSst.path(), err)
 	}
-	// Current overlap SST exhausted — open the next one
-	for next := src.overlapIdx + 1; next < len(src.overlapping); next++ {
-		if err := src.openOverlap(next); err != nil {
-			return nil
-		}
-		// openOverlap already set overlapHead to the first entry.
-		// Return that entry and load the following one into overlapHead.
-		if src.overlapHead != nil {
-			first := src.overlapHead
-			next, err := readEntry(src.overlapRdr, src.crcTable)
-			if err != nil {
-				src.overlapHead = nil
-			} else {
-				src.overlapHead = next
-			}
-			return first
+	src.srcHead = e
+	return nil
+}
+
+// nextOverlap loads the next entry of Stream B, moving on to the next
+// overlapping SST when one ends, or nil when all have ended.
+func (src *compactionSrc) nextOverlap() error {
+	e, err := readEntry(src.overlapRdr, src.crcTable)
+	if err != nil && err != ErrEntryNotFound {
+		return fmt.Errorf("compaction: read %s: %w", src.overlapping[src.overlapIdx].path(), err)
+	}
+	src.overlapHead = e
+	for src.overlapHead == nil && src.overlapIdx+1 < len(src.overlapping) {
+		if err := src.openOverlap(src.overlapIdx + 1); err != nil { // loads its first entry
+			return err
 		}
 	}
 	return nil
 }
 
-// advance selects the next entry to write via 2-pointer comparison.
-// Sets src.pending and returns ErrCompactionDone when both streams are exhausted.
+// advance selects the next entry to write via 2-pointer comparison and stores it
+// in src.pending. When both streams hold a key, the higher seq wins and the other
+// entry is discarded.
 //
 // Parameters:
 //   - None
@@ -908,6 +906,8 @@ func (src *compactionSrc) nextOverlapEntry() *entry {
 //
 // Errors:
 //   - ErrCompactionDone: Thrown to indicate no more entries are left to process.
+//   - Throws read errors. They must fail the compaction: treating one as the end
+//     of a stream would lose the rest of that file.
 func (src *compactionSrc) advance() error {
 	a := src.srcHead
 	b := src.overlapHead
@@ -917,46 +917,23 @@ func (src *compactionSrc) advance() error {
 		return ErrCompactionDone
 	}
 
-	if b == nil || (a != nil && a.key < b.key) {
-		// Stream A wins
-		src.pending = a
-		e, err := readEntry(src.srcRdr, src.crcTable)
-		if err != nil {
-			src.srcHead = nil
-		} else {
-			src.srcHead = e
-		}
-	} else if a == nil || b.key < a.key {
-		// Stream B wins
+	useA := a != nil && (b == nil || a.key <= b.key)
+	useB := b != nil && (a == nil || b.key <= a.key)
+	src.pending = a
+	if !useA || (useB && b.seq > a.seq) {
 		src.pending = b
-		src.overlapHead = src.nextOverlapEntry()
-	} else {
-		// Key tie: keep higher seq, discard the other
-		if a.seq >= b.seq {
-			src.pending = a
-			// Advance Stream A
-			e, err := readEntry(src.srcRdr, src.crcTable)
-			if err != nil {
-				src.srcHead = nil
-			} else {
-				src.srcHead = e
-			}
-			// Discard Stream B's duplicate
-			src.overlapHead = src.nextOverlapEntry()
-		} else {
-			src.pending = b
-			// Advance Stream B
-			src.overlapHead = src.nextOverlapEntry()
-			// Discard Stream A's duplicate
-			e, err := readEntry(src.srcRdr, src.crcTable)
-			if err != nil {
-				src.srcHead = nil
-			} else {
-				src.srcHead = e
-			}
-		}
 	}
 
+	if useA {
+		if err := src.nextSrc(); err != nil {
+			return err
+		}
+	}
+	if useB {
+		if err := src.nextOverlap(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1018,6 +995,10 @@ func (newSst *sst) compact(src *compactionSrc, isLastLevel bool) error {
 		}
 
 		if err := src.advance(); err == ErrCompactionDone {
+			if cw.numKeys == 0 {
+				cw.abort() // nothing left to write; newSst stays without an index
+				return ErrCompactionDone
+			}
 			if err2 := cw.finalize(); err2 != nil {
 				cw.abort()
 				return err2
@@ -1360,7 +1341,11 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 			}
 		}
 
-		lvlObj.sortByStartKey()
+		if lvl == 0 {
+			lvlObj.sortByAge()
+		} else {
+			lvlObj.sortByStartKey()
+		}
 	}
 
 	return ssts, maxSeq, maxFilenum, nil
