@@ -86,21 +86,27 @@ func newMemtable() *memtable {
 // Errors:
 //   - ErrKeyNotFound: Thrown when the key does not exist in the memtable or has been deleted (tombstone).
 func (m *memtable) get(key string) (value []byte, err error) {
+	n := m.find(key)
+	if n == nil || n.tombstone {
+		return nil, ErrKeyNotFound
+	}
+	return n.value, nil
+}
+
+// find returns the node for key, or nil if the memtable has no entry for it. A
+// deleted key has a tombstone node, which callers must treat as final: older
+// layers may still hold a value that the tombstone hides.
+func (m *memtable) find(key string) *node {
 	curr := m.head
 	for l := m.height - 1; l >= 0; l-- {
 		for curr.next[l] != nil && curr.next[l].key < key {
 			curr = curr.next[l]
 		}
 	}
-
-	curr = curr.next[0] // step forward at level 0
-	if curr != nil && curr.key == key {
-		if curr.tombstone {
-			return nil, ErrKeyNotFound // treat tombstone as deleted
-		}
-		return curr.value, nil
+	if n := curr.next[0]; n != nil && n.key == key {
+		return n
 	}
-	return nil, ErrKeyNotFound
+	return nil
 }
 
 // insert adds a new key-value pair to the memtable or updates an existing one.

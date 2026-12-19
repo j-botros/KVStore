@@ -276,22 +276,17 @@ func (e *StorageEngine) Get(key string) (value []byte, err error) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	// Search active Memtable for key-value
-	value, err = e.active.memtable.get(key)
-	if err == nil {
-		return value, nil
-	} else if err != ErrKeyNotFound {
-		return nil, err
+	// Search the memtables from newest to oldest. The first entry found decides,
+	// even if it is a tombstone.
+	n := e.active.memtable.find(key)
+	for i := len(e.immutables) - 1; n == nil && i >= 0; i-- {
+		n = e.immutables[i].memtable.find(key)
 	}
-
-	// Search immutable Memtables from newest to oldest
-	for i := len(e.immutables) - 1; i >= 0; i-- {
-		value, err = e.immutables[i].memtable.get(key)
-		if err == nil {
-			return value, nil
-		} else if err != ErrKeyNotFound {
-			return nil, err
+	if n != nil {
+		if n.tombstone {
+			return nil, ErrKeyNotFound
 		}
+		return n.value, nil
 	}
 
 	// Search SSTables for key-value

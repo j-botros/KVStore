@@ -1089,7 +1089,8 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 	for l <= r {
 		m := (r + l) / 2
 
-		if key <= (*index)[m].lastKey && key > (*index)[m].prevBlockKey {
+		// The first block has no predecessor, so it also covers the empty key.
+		if key <= (*index)[m].lastKey && (m == 0 || key > (*index)[m].prevBlockKey) {
 			return (*index)[m].offset, (*index)[m].length, nil
 		} else if key > (*index)[m].lastKey {
 			l = m + 1

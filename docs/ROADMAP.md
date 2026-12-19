@@ -12,7 +12,7 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 1.3 Topology resolves every shard a node belongs to, the cluster config is validated, and `main` opens one engine per shard under `data_dir` (B-6)
 
 ## 2. Storage engine durability — `feature/2-engine-durability`
-- [ ] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)
+- [x] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)
 - [ ] 2.2 WAL replay keeps the first write and cuts off a torn tail (B-I18)
 - [ ] 2.3 Flushes are serialized and resume after a restart (B-10a, B-14)
 - [ ] 2.4 Compaction keeps newest data, drops no entries and emits no empty files (B-2, B-10b, B-10c, B-I17)
