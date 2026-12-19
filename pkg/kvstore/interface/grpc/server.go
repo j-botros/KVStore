@@ -82,6 +82,11 @@ func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) err
 		return err
 	}
 
+	// Read the sequence number before the data. Writes made in between may then be
+	// in the snapshot without being counted, so the receiver gets them twice, which
+	// is harmless. The other way round it would miss them.
+	seq := shard.GetSeqNum()
+
 	const batchSize = 500
 	batch := make([]*LogEntry, 0, batchSize)
 
@@ -103,7 +108,7 @@ func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) err
 	// and the IsLast marker so the receiver knows the snapshot is complete.
 	return stream.Send(&ReplayChunk{
 		Entries:      batch,
-		SenderSeqNum: shard.GetSeqNum(),
+		SenderSeqNum: seq,
 		IsLast:       true,
 	})
 }
