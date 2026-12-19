@@ -95,7 +95,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 		if node.Id == self {
 			continue
 		}
-		peer, err := grpcInterface.NewNodeClientAdapter(node.GrpcAddr)
+		peer, err := grpcInterface.NewNodeClientAdapter(self, node.GrpcAddr)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to connect to node %s at %s: %w", node.Id, node.GrpcAddr, err)
 		}
@@ -120,6 +120,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 			MinKey:   s.StartKey,
 			MaxKey:   s.EndKey,
 			IsLeader: s.isLeader,
+			LeaderID: s.Leader,
 			Engine:   engine,
 		}
 		role := "follower"

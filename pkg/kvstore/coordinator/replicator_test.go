@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
 
 // flakyFollower records the entries it accepts and can be switched off.
@@ -115,4 +117,96 @@ func TestReplicator_StopsWhenShardCloses(t *testing.T) {
 		defer s.replicators[0].mu.Unlock()
 		return !s.replicators[0].running
 	})
+}
+
+// openEngineIn opens an engine in its own directory, for tests with several nodes.
+func openEngineIn(t *testing.T, dir string) *storageengine.StorageEngine {
+	t.Helper()
+	e, err := storageengine.OpenStorageEngine(dir, 64<<20, 64<<20, 4096, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// A follower that misses entries its leader no longer has queued, as after a
+// leader restart, refuses the next one, catches up, and then accepts it.
+func TestReplicateEntry_GapStartsCatchUp(t *testing.T) {
+	dir, ctx := t.TempDir(), context.Background()
+	before := newSingleShard(openEngineIn(t, dir), NewShardRouter(nil), nil, "", "", true, nil) // no follower: entries are lost
+	for _, k := range []string{"a", "b", "c"} {
+		if err := before.Put(ctx, k, []byte("v-"+k)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var leader *Coordinator
+	follower := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil),
+		&mockNodeClient{
+			getSeqNumFunc: func(ctx context.Context) (uint64, error) { return coordClient{leader}.GetSeqNum(ctx) },
+			replaySnapshotFunc: func(ctx context.Context, seq uint64, onChunk func(uint64, []LogEntry, bool) error) error {
+				return coordClient{leader}.ReplaySnapshot(ctx, seq, onChunk)
+			},
+		}, "", "", false, nil)
+	leader = newSingleShard(openEngineIn(t, dir), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
+
+	if err := follower.shards[0].ReplicateEntry(LogEntry{SeqNum: 3, Operation: "PUT", Key: "c"}); !errors.Is(err, ErrOutOfSync) {
+		t.Errorf("entry after a gap: err = %v, want ErrOutOfSync", err)
+	}
+	if err := leader.Put(ctx, "d", []byte("v-d")); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.Delete(ctx, "a"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the follower to catch up", func() bool { return follower.shards[0].GetSeqNum() == 5 })
+	for _, k := range []string{"b", "c", "d"} {
+		if got := mustGet(t, follower, k); got != "v-"+k {
+			t.Errorf("Get(%s) = %q, want %q", k, got, "v-"+k)
+		}
+	}
+	if _, err := follower.Get(ctx, "a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(a) err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestReplicateEntry_RefusesWrongRoleAndKey(t *testing.T) {
+	entry := LogEntry{SeqNum: 1, Operation: "PUT", Key: "Z", Value: []byte("v")}
+	leader, _ := newTestCoord(t, coordOpts{isLeader: true})
+	if err := leader.shards[0].ReplicateEntry(entry); !errors.Is(err, ErrNotLeader) {
+		t.Errorf("replicating to a leader: err = %v, want ErrNotLeader", err)
+	}
+	follower, _ := newTestCoord(t, coordOpts{minKey: "A", maxKey: "M"})
+	if err := follower.shards[0].ReplicateEntry(entry); !errors.Is(err, ErrWrongShard) {
+		t.Errorf("key out of range: err = %v, want ErrWrongShard", err)
+	}
+	for _, c := range []*Coordinator{leader, follower} {
+		if got := c.shards[0].GetSeqNum(); got != 0 {
+			t.Errorf("seq = %d after a refused entry, want 0", got)
+		}
+	}
+}
+
+// Entries that arrive while a copy is being received must not be applied: the
+// copy would silently replace them.
+func TestReplicateEntry_RefusedDuringRecovery(t *testing.T) {
+	var follower *Coordinator
+	entry := LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: []byte("v")}
+	leader := &mockNodeClient{
+		getSeqNumFunc: func(context.Context) (uint64, error) { return 7, nil },
+		replaySnapshotFunc: func(_ context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
+			if err := follower.shards[0].ReplicateEntry(entry); !errors.Is(err, ErrRecovering) {
+				t.Errorf("err = %v, want ErrRecovering", err)
+			}
+			return onChunk(7, nil, true)
+		},
+	}
+	follower, _ = newTestCoord(t, coordOpts{leaderClient: leader})
+	if err := follower.RecoverIfNeeded(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	entry.SeqNum = 8
+	if err := follower.shards[0].ReplicateEntry(entry); err != nil {
+		t.Errorf("after recovery: %v", err)
+	}
 }

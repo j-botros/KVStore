@@ -506,3 +506,21 @@ func TestGRPC_ReplicationRPCs_AddressOneShard(t *testing.T) {
 		t.Errorf("GetSeqNum on an unknown shard = %v, want FailedPrecondition", err)
 	}
 }
+
+// Only the shard's leader may replicate into it.
+func TestGRPC_ReplicateEntry_ChecksSender(t *testing.T) {
+	e, err := storageengine.OpenStorageEngine(t.TempDir(), 64<<20, 64<<20, 4096, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord := coordinator.NewCoordinator(coordinator.NewShardRouter(nil),
+		coordinator.NewShard(coordinator.ShardConfig{ID: "s1", LeaderID: "n1", Engine: e}))
+	a, _ := serve(t, "n2", coord)
+	entry := coordinator.LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: []byte("v")}
+	for _, sender := range []string{"", "n3", "n1"} {
+		from := &NodeClientAdapter{client: a.client, selfID: sender, shardID: "s1"}
+		if err := from.ReplicateEntry(ctxT(t), entry); (err == nil) != (sender == "n1") {
+			t.Errorf("entry from %q: err = %v", sender, err)
+		}
+	}
+}

@@ -25,7 +25,7 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 3.2 Engine replaces all its data with a snapshot, atomically (B-5)
 - [x] 3.3 Leader sends through one ordered, retrying queue per follower (B-3)
 - [x] 3.4 Shards take their sequence number from the engine, so it survives restarts, and followers drop duplicates (B-4, B-5)
-- [ ] 3.5 Followers catch up after a gap, and check the sender and key range
+- [x] 3.5 Followers catch up after a gap, and check the sender and key range
 
 ## 4. Replica recovery — `feature/4-replica-recovery`
 - [ ] 4.1 Snapshot reads do not block writes, and carry sequence numbers and tombstones

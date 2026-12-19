@@ -124,6 +124,9 @@ func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequ
 		return nil, err
 	}
 
+	if err := shard.CheckLeader(incoming(ctx, nodeIDKey)); err != nil {
+		return &ReplicateEntryResponse{Success: false, ErrorDetail: err.Error()}, nil
+	}
 	err = shard.ReplicateEntry(coordinator.LogEntry{
 		SeqNum:    entry.SeqNum,
 		Operation: entry.Operation,

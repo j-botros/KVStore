@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
@@ -16,6 +18,8 @@ type ShardConfig struct {
 	MinKey   string // inclusive; "" means no lower bound
 	MaxKey   string // exclusive; "" means no upper bound
 	IsLeader bool
+
+	LeaderID string // node ID of the shard's leader; "" accepts replication from any node
 
 	Engine       *storageengine.StorageEngine // holds only this shard's data
 	LeaderClient NodeClient                   // the shard's leader; set only on followers
@@ -29,14 +33,19 @@ type Shard struct {
 	minKey   string
 	maxKey   string
 	isLeader bool
+	leaderID string
 
 	engine       *storageengine.StorageEngine
 	leaderClient NodeClient
 	followers    []NodeClient
 	replicators  []*replicator // one per follower
 
-	writeMu  sync.Mutex                    // keeps the engine and the replication queues in the same order
-	snapshot *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
+	writeMu    sync.Mutex                    // keeps the engine and the replication queues in the same order
+	recovering bool                          // local data is being replaced; guarded by writeMu
+	snapshot   *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
+
+	recoverMu  sync.Mutex  // held during a recovery, so only one runs at a time
+	catchingUp atomic.Bool // a background recovery is running
 
 	ctx   context.Context // ends when the shard closes
 	close context.CancelFunc
@@ -49,6 +58,7 @@ func NewShard(cfg ShardConfig) *Shard {
 		minKey:       cfg.MinKey,
 		maxKey:       cfg.MaxKey,
 		isLeader:     cfg.IsLeader,
+		leaderID:     cfg.LeaderID,
 		engine:       cfg.Engine,
 		leaderClient: cfg.LeaderClient,
 		followers:    cfg.Followers,
@@ -138,7 +148,9 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 // not from client-facing requests.
 //
 // An entry this shard already has is skipped and reported as applied, because the
-// leader sends an entry again when it did not see the reply.
+// leader sends an entry again when it did not see the reply. An entry that does
+// not directly follow the last one is refused, and the shard starts catching up
+// with its leader in the background. The leader keeps retrying meanwhile.
 func (s *Shard) ReplicateEntry(entry LogEntry) error {
 	en := storageengine.Entry{Seq: entry.SeqNum, Key: entry.Key, Value: entry.Value}
 	switch entry.Operation {
@@ -149,12 +161,54 @@ func (s *Shard) ReplicateEntry(entry LogEntry) error {
 		return fmt.Errorf("unknown replication operation %q", entry.Operation)
 	}
 
+	if s.isLeader {
+		return fmt.Errorf("%w: this node does", ErrNotLeader)
+	}
+	if !s.ownsKey(entry.Key) {
+		return fmt.Errorf("%w: %q", ErrWrongShard, entry.Key)
+	}
+
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	if entry.SeqNum <= s.engine.LastSeq() {
+	if s.recovering {
+		return ErrRecovering
+	}
+	last := s.engine.LastSeq()
+	if entry.SeqNum <= last {
 		return nil
 	}
+	if entry.SeqNum > last+1 {
+		s.catchUpLater()
+		return fmt.Errorf("%w: got seq %d after %d", ErrOutOfSync, entry.SeqNum, last)
+	}
 	return s.engine.Apply([]storageengine.Entry{en})
+}
+
+// CheckLeader returns ErrNotLeader unless nodeID leads this shard.
+func (s *Shard) CheckLeader(nodeID string) error {
+	if s.leaderID != "" && nodeID != s.leaderID {
+		return fmt.Errorf("%w: %q sent it, %q leads", ErrNotLeader, nodeID, s.leaderID)
+	}
+	return nil
+}
+
+// catchUpTimeout bounds one background recovery, in case the leader hangs.
+const catchUpTimeout = 10 * time.Minute
+
+// catchUpLater recovers from the leader in the background, unless that is already
+// happening.
+func (s *Shard) catchUpLater() {
+	if !s.catchingUp.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.catchingUp.Store(false)
+		ctx, cancel := context.WithTimeout(s.ctx, catchUpTimeout)
+		defer cancel()
+		if err := s.RecoverIfNeeded(ctx); err != nil {
+			log.Printf("shard %s: catching up with the leader failed: %v", s.id, err)
+		}
+	}()
 }
 
 // GetSeqNum returns the sequence number of the newest write in this shard's
@@ -214,6 +268,12 @@ func (s *Shard) discardSnapshotLocked() {
 
 // copyFrom replaces this shard's data with a full copy of a peer's.
 func (s *Shard) copyFrom(ctx context.Context, peer NodeClient) error {
+	// Entries applied from here on could be newer than the copy and get lost when
+	// it replaces them, so refuse them until it is in place.
+	s.writeMu.Lock()
+	s.recovering = true
+	s.writeMu.Unlock()
+
 	err := peer.ReplaySnapshot(ctx, s.GetSeqNum(), s.ApplySnapshot)
 
 	// A stream that ended early leaves an unfinished snapshot behind.
@@ -223,6 +283,7 @@ func (s *Shard) copyFrom(ctx context.Context, peer NodeClient) error {
 		err = errors.New("the snapshot ended before its final batch")
 	}
 	s.discardSnapshotLocked()
+	s.recovering = false
 	return err
 }
 
@@ -233,6 +294,9 @@ func (s *Shard) copyFrom(ctx context.Context, peer NodeClient) error {
 //   - If this node is a follower, it checks with the shard leader and applies a snapshot
 //     if its sequence number is behind or its storage engine lost data to corruption.
 func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+
 	mySeq := s.GetSeqNum()
 
 	// Leader Recovery: Peer-assisted recovery from most up-to-date follower

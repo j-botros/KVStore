@@ -11,6 +11,9 @@ import (
 // part of the replicated data.
 const shardIDKey = "kv-shard-id"
 
+// nodeIDKey carries the ID of the node that sent a replicated entry.
+const nodeIDKey = "kv-node-id"
+
 // withShardID adds the shard an RPC acts on to its outgoing metadata.
 func withShardID(ctx context.Context, shardID string) context.Context {
 	return metadata.AppendToOutgoingContext(ctx, shardIDKey, shardID)
