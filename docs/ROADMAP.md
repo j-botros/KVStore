@@ -21,7 +21,7 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 2.7 Deleting a missing key is reported, and the key count is exact (B-7, B-15, B-I15, B-I16)
 
 ## 3. Replication log — `feature/3-replication-log`
-- [ ] 3.1 Engine applies batches of entries at given sequence numbers
+- [x] 3.1 Engine applies batches of entries at given sequence numbers
 - [ ] 3.2 Engine replaces all its data with a snapshot, atomically (B-5)
 - [ ] 3.3 Leader sends through one ordered, retrying queue per follower (B-3)
 - [ ] 3.4 Shards take their sequence number from the engine, so it survives restarts (B-4)
