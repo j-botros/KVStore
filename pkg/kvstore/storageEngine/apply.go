@@ -1,0 +1,83 @@
+package storageengine
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Entry is one write in an engine's log.
+type Entry struct {
+	Seq       uint64
+	Key       string
+	Value     []byte // empty for a tombstone
+	Tombstone bool   // the write deletes Key
+}
+
+// LastSeq returns the sequence number of the newest write, or 0 if there is none.
+// It survives restarts.
+func (e *StorageEngine) LastSeq() uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.nextSeq - 1
+}
+
+// Apply writes entries that already have sequence numbers, such as those
+// replicated from another node. The numbers must increase, starting above
+// LastSeq; gaps are allowed. Deleting an absent key is not an error here, because
+// the entry still takes up its place in the log.
+//
+// The entries become durable together: after an error, none were written.
+//
+// Errors:
+//   - ErrBadSeq: Thrown if the sequence numbers do not increase.
+//   - Throws errors if writing to the WAL fails.
+func (e *StorageEngine) Apply(entries []Entry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	last := e.nextSeq - 1
+	for _, en := range entries {
+		if en.Seq <= last {
+			return fmt.Errorf("%w: got %d after %d", ErrBadSeq, en.Seq, last)
+		}
+		last = en.Seq
+	}
+	if err := e.active.wal.writeEntries(entries); err != nil {
+		return err
+	}
+	for _, en := range entries {
+		e.insertLocked(en)
+	}
+	e.nextSeq = last + 1
+	e.flushIfFullLocked()
+	return nil
+}
+
+// insertLocked puts an entry that is already in the WAL into the active memtable
+// and updates the live key counts. Callers hold e.mu.
+func (e *StorageEngine) insertLocked(en Entry) {
+	old, err := e.getLocked(en.Key)
+	if !errors.Is(err, ErrKeyNotFound) { // an unreadable old value still counts as a key
+		e.keysTotal.Add(-1)
+		e.dataBytes.Add(-int64(len(en.Key) + len(old)))
+	}
+	if en.Tombstone {
+		e.active.memtable.delete(en.Key, en.Seq)
+		return
+	}
+	e.active.memtable.insert(en.Key, en.Value, en.Seq)
+	e.keysTotal.Add(1)
+	e.dataBytes.Add(int64(len(en.Key) + len(en.Value)))
+}
+
+// flushIfFullLocked starts a background flush if the active memtable has reached
+// its capacity. Callers hold e.mu.
+func (e *StorageEngine) flushIfFullLocked() {
+	if e.active.memtable.sizeBytes >= e.memCapacity {
+		e.rotateLocked()
+		go func() { _ = e.flushImmutables() }()
+	}
+}

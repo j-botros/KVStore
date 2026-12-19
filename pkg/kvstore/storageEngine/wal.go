@@ -66,10 +66,14 @@ func (wal *wal) path() string {
 //   - Throws errors if opening the file, seeking, writing bytes, or syncing to disk fails.
 //   - io.ErrShortWrite: Thrown if fewer bytes were written than expected.
 func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) error {
-	filename := wal.path()
+	return wal.writeEntries([]Entry{{Seq: seq, Key: key, Value: value, Tombstone: tombstone}})
+}
 
+// writeEntries appends entries to the WAL file with a single write and a single
+// sync. Either all of them are in the WAL afterwards or, on error, none are.
+func (wal *wal) writeEntries(entries []Entry) error {
 	walFile, err := os.OpenFile(
-		filename,
+		wal.path(),
 		os.O_WRONLY|os.O_APPEND|os.O_CREATE,
 		0644,
 	)
@@ -85,29 +89,31 @@ func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) e
 	}
 
 	buf := new(bytes.Buffer)
+	for _, e := range entries {
+		start := buf.Len()
 
-	// Write: seq (8 bytes)
-	binary.Write(buf, binary.LittleEndian, seq)
+		// Write: seq (8 bytes)
+		binary.Write(buf, binary.LittleEndian, e.Seq)
 
-	// Write: tombstone (1 byte)
-	if tombstone {
-		buf.WriteByte(1)
-	} else {
-		buf.WriteByte(0)
+		// Write: tombstone (1 byte)
+		if e.Tombstone {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+
+		// Write: key length (4 bytes) + key
+		binary.Write(buf, binary.LittleEndian, uint32(len(e.Key)))
+		buf.WriteString(e.Key)
+
+		// Write: value length (4 bytes) + value
+		binary.Write(buf, binary.LittleEndian, uint32(len(e.Value)))
+		buf.Write(e.Value)
+
+		// Write: checksum (4 bytes)
+		checksum := crc32.Checksum(buf.Bytes()[start:], wal.crcTable)
+		binary.Write(buf, binary.LittleEndian, checksum)
 	}
-
-	// Write: key length (4 bytes) + key
-	keyBytes := []byte(key)
-	binary.Write(buf, binary.LittleEndian, uint32(len(keyBytes)))
-	buf.Write(keyBytes)
-
-	// Write: value length (4 bytes) + key
-	binary.Write(buf, binary.LittleEndian, uint32(len(value)))
-	buf.Write(value)
-
-	// Write: checksum (4 bytes)
-	checksum := crc32.Checksum(buf.Bytes(), wal.crcTable)
-	binary.Write(buf, binary.LittleEndian, checksum)
 
 	// Rollback if error or fewer bytes written than expected
 	bytesWritten, err := walFile.Write(buf.Bytes())
@@ -127,7 +133,9 @@ func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) e
 		return err
 	}
 
-	wal.lastSeq = seq
+	for _, e := range entries {
+		wal.lastSeq = max(wal.lastSeq, e.Seq)
+	}
 	return nil
 }
 

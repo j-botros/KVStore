@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,8 @@ type ShardConfig struct {
 	MaxKey   string // exclusive; "" means no upper bound
 	IsLeader bool
 
+	LeaderID string // node ID of the shard's leader; "" accepts replication from any node
+
 	Engine       *storageengine.StorageEngine // holds only this shard's data
 	LeaderClient NodeClient                   // the shard's leader; set only on followers
 	Followers    []NodeClient                 // the shard's followers; set only on the leader
@@ -30,26 +33,45 @@ type Shard struct {
 	minKey   string
 	maxKey   string
 	isLeader bool
+	leaderID string
 
 	engine       *storageengine.StorageEngine
 	leaderClient NodeClient
 	followers    []NodeClient
+	replicators  []*replicator // one per follower
 
-	seqNum atomic.Uint64 // monotonically increasing log index for replication
+	writeMu    sync.Mutex                    // keeps the engine and the replication queues in the same order
+	recovering bool                          // local data is being replaced; guarded by writeMu
+	snapshot   *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
+
+	recoverMu  sync.Mutex  // held during a recovery, so only one runs at a time
+	catchingUp atomic.Bool // a background recovery is running
+
+	ctx   context.Context // ends when the shard closes
+	close context.CancelFunc
 }
 
 // NewShard builds this node's copy of a shard.
 func NewShard(cfg ShardConfig) *Shard {
-	return &Shard{
+	s := &Shard{
 		id:           cfg.ID,
 		minKey:       cfg.MinKey,
 		maxKey:       cfg.MaxKey,
 		isLeader:     cfg.IsLeader,
+		leaderID:     cfg.LeaderID,
 		engine:       cfg.Engine,
 		leaderClient: cfg.LeaderClient,
 		followers:    cfg.Followers,
 	}
+	s.ctx, s.close = context.WithCancel(context.Background())
+	for _, f := range cfg.Followers {
+		s.replicators = append(s.replicators, newReplicator(s.ctx, s.id, f))
+	}
+	return s
 }
+
+// Close stops replication. Entries still queued are not sent.
+func (s *Shard) Close() { s.close() }
 
 // ownsKey reports whether key falls in this shard's range [minKey, maxKey).
 func (s *Shard) ownsKey(key string) bool {
@@ -80,11 +102,13 @@ func (s *Shard) Put(ctx context.Context, key string, value []byte) error {
 		return s.leaderClient.ForwardPut(ctx, key, value)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if err := s.engine.Put(key, value); err != nil {
 		return err
 	}
-	s.replicateAsync(LogEntry{
-		SeqNum:    s.seqNum.Add(1),
+	s.replicate(LogEntry{
+		SeqNum:    s.engine.LastSeq(),
 		Operation: "PUT",
 		Key:       key,
 		Value:     value,
@@ -101,6 +125,8 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 		return s.leaderClient.ForwardDelete(ctx, key)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	err := s.engine.Delete(key)
 	if errors.Is(err, storageengine.ErrKeyNotFound) {
 		return ErrNotFound
@@ -108,8 +134,8 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	s.replicateAsync(LogEntry{
-		SeqNum:    s.seqNum.Add(1),
+	s.replicate(LogEntry{
+		SeqNum:    s.engine.LastSeq(),
 		Operation: "DELETE",
 		Key:       key,
 	})
@@ -117,27 +143,78 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 }
 
 // ReplicateEntry applies an inbound replication entry from the leader directly
-// to the storage engine. It bypasses the isLeader guard — this path is only
-// reachable via the gRPC ReplicateEntry RPC, not from client-facing requests.
+// to the storage engine, under the leader's sequence number. It bypasses the
+// isLeader guard — this path is only reachable via the gRPC ReplicateEntry RPC,
+// not from client-facing requests.
+//
+// An entry this shard already has is skipped and reported as applied, because the
+// leader sends an entry again when it did not see the reply. An entry that does
+// not directly follow the last one is refused, and the shard starts catching up
+// with its leader in the background. The leader keeps retrying meanwhile.
 func (s *Shard) ReplicateEntry(entry LogEntry) error {
+	en := storageengine.Entry{Seq: entry.SeqNum, Key: entry.Key, Value: entry.Value}
 	switch entry.Operation {
 	case "PUT":
-		return s.engine.Put(entry.Key, entry.Value)
 	case "DELETE":
-		err := s.engine.Delete(entry.Key)
-		if errors.Is(err, storageengine.ErrKeyNotFound) {
-			return nil // idempotent: already absent is fine
-		}
-		return err
+		en.Value, en.Tombstone = nil, true
 	default:
 		return fmt.Errorf("unknown replication operation %q", entry.Operation)
 	}
+
+	if s.isLeader {
+		return fmt.Errorf("%w: this node does", ErrNotLeader)
+	}
+	if !s.ownsKey(entry.Key) {
+		return fmt.Errorf("%w: %q", ErrWrongShard, entry.Key)
+	}
+
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.recovering {
+		return ErrRecovering
+	}
+	last := s.engine.LastSeq()
+	if entry.SeqNum <= last {
+		return nil
+	}
+	if entry.SeqNum > last+1 {
+		s.catchUpLater()
+		return fmt.Errorf("%w: got seq %d after %d", ErrOutOfSync, entry.SeqNum, last)
+	}
+	return s.engine.Apply([]storageengine.Entry{en})
 }
 
-// Return sequence number.
-// Used for searching for the latest seqNum in a node.
+// CheckLeader returns ErrNotLeader unless nodeID leads this shard.
+func (s *Shard) CheckLeader(nodeID string) error {
+	if s.leaderID != "" && nodeID != s.leaderID {
+		return fmt.Errorf("%w: %q sent it, %q leads", ErrNotLeader, nodeID, s.leaderID)
+	}
+	return nil
+}
+
+// catchUpTimeout bounds one background recovery, in case the leader hangs.
+const catchUpTimeout = 10 * time.Minute
+
+// catchUpLater recovers from the leader in the background, unless that is already
+// happening.
+func (s *Shard) catchUpLater() {
+	if !s.catchingUp.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.catchingUp.Store(false)
+		ctx, cancel := context.WithTimeout(s.ctx, catchUpTimeout)
+		defer cancel()
+		if err := s.RecoverIfNeeded(ctx); err != nil {
+			log.Printf("shard %s: catching up with the leader failed: %v", s.id, err)
+		}
+	}()
+}
+
+// GetSeqNum returns the sequence number of the newest write in this shard's
+// engine. It survives restarts.
 func (s *Shard) GetSeqNum() uint64 {
-	return s.seqNum.Load()
+	return s.engine.LastSeq()
 }
 
 // Scan iterates every live key-value pair in this shard's storage engine.
@@ -147,17 +224,67 @@ func (s *Shard) Scan(yield func(key string, value []byte) error) error {
 	return s.engine.Scan(yield)
 }
 
-// Applies a single batch of entries from a recovery snapshot.
-func (s *Shard) ApplySnapshot(donorSeqNum uint64, entries []LogEntry, isFinal bool) error {
-	for _, e := range entries {
-		if err := s.engine.Put(e.Key, e.Value); err != nil {
+// ApplySnapshot receives one batch of a full copy of a peer's data. Batches are
+// kept aside until the final one, which replaces all local data in one step and
+// adopts the donor's sequence number. Until then, and after an error, the shard
+// still has its old data.
+func (s *Shard) ApplySnapshot(donorSeqNum uint64, entries []LogEntry, isFinal bool) (err error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	defer func() {
+		if err != nil {
+			s.discardSnapshotLocked()
+		}
+	}()
+
+	if s.snapshot == nil {
+		if s.snapshot, err = s.engine.NewSnapshot(); err != nil {
 			return err
 		}
 	}
-	if isFinal {
-		s.seqNum.Store(donorSeqNum)
+	batch := make([]storageengine.Entry, len(entries))
+	for i, e := range entries {
+		batch[i] = storageengine.Entry{Seq: e.SeqNum, Key: e.Key, Value: e.Value}
 	}
+	if err := s.snapshot.Add(batch); err != nil {
+		return err
+	}
+	if !isFinal {
+		return nil
+	}
+	if err := s.snapshot.Commit(donorSeqNum); err != nil {
+		return err
+	}
+	s.snapshot = nil
 	return nil
+}
+
+func (s *Shard) discardSnapshotLocked() {
+	if s.snapshot != nil {
+		s.snapshot.Abort()
+		s.snapshot = nil
+	}
+}
+
+// copyFrom replaces this shard's data with a full copy of a peer's.
+func (s *Shard) copyFrom(ctx context.Context, peer NodeClient) error {
+	// Entries applied from here on could be newer than the copy and get lost when
+	// it replaces them, so refuse them until it is in place.
+	s.writeMu.Lock()
+	s.recovering = true
+	s.writeMu.Unlock()
+
+	err := peer.ReplaySnapshot(ctx, s.GetSeqNum(), s.ApplySnapshot)
+
+	// A stream that ended early leaves an unfinished snapshot behind.
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err == nil && s.snapshot != nil {
+		err = errors.New("the snapshot ended before its final batch")
+	}
+	s.discardSnapshotLocked()
+	s.recovering = false
+	return err
 }
 
 // RecoverIfNeeded checks if this node needs to synchronize state with shard peers:
@@ -165,16 +292,18 @@ func (s *Shard) ApplySnapshot(donorSeqNum uint64, entries []LogEntry, isFinal bo
 //     it queries all followers to find the one with the highest sequence number and
 //     recovers the full snapshot from that follower (peer-assisted leader recovery).
 //   - If this node is a follower, it checks with the shard leader and applies a snapshot
-//     if it has no local data or its sequence number is behind.
+//     if its sequence number is behind or its storage engine lost data to corruption.
 func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
-	stats := s.engine.Stats()
-	hasLocalData := stats.SstableDiskUsageBytes > 0 || stats.WalSizeBytes > 0 || stats.MemtableSizeBytes > 0 || stats.KeysTotal > 0
+	s.recoverMu.Lock()
+	defer s.recoverMu.Unlock()
+
+	mySeq := s.GetSeqNum()
 
 	// Leader Recovery: Peer-assisted recovery from most up-to-date follower
 
 	if s.isLeader {
 		// If the leader already has local data, it recovered from its own WAL/SSTables.
-		if hasLocalData || len(s.followers) == 0 {
+		if mySeq > 0 || len(s.followers) == 0 {
 			return nil
 		}
 
@@ -196,7 +325,7 @@ func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
 
 		if bestPeer != nil && maxSeq > 0 {
 			log.Printf("RecoverIfNeeded: leader disk is empty; recovering from follower with highest seq=%d...", maxSeq)
-			if err := bestPeer.ReplaySnapshot(ctx, 0, s.ApplySnapshot); err != nil {
+			if err := s.copyFrom(ctx, bestPeer); err != nil {
 				return fmt.Errorf("RecoverIfNeeded: leader recovery from follower failed: %w", err)
 			}
 			log.Printf("RecoverIfNeeded: leader successfully recovered state up to seq=%d.", s.GetSeqNum())
@@ -217,16 +346,14 @@ func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("RecoverIfNeeded: query leader seqnum: %w", err)
 	}
 
-	mySeq := s.GetSeqNum()
+	// If the leader has data (leaderSeq > 0) and this node is behind or lost
+	// entries, apply the recovery snapshot.
+	damaged := s.engine.Damaged()
+	if leaderSeq > 0 && (mySeq < leaderSeq || damaged) {
+		log.Printf("RecoverIfNeeded: follower node is behind leader (local seq=%d damaged=%v, leader seq=%d). Initiating snapshot recovery...",
+			mySeq, damaged, leaderSeq)
 
-	// If the leader has data (leaderSeq > 0) and this node has no data on disk
-	// (or is behind), apply the recovery snapshot.
-	if leaderSeq > 0 && (!hasLocalData || mySeq < leaderSeq) {
-		log.Printf("RecoverIfNeeded: follower node is behind leader (local seq=%d hasLocalData=%v, leader seq=%d). Initiating snapshot recovery...",
-			mySeq, hasLocalData, leaderSeq)
-
-		err := s.leaderClient.ReplaySnapshot(ctx, mySeq, s.ApplySnapshot)
-		if err != nil {
+		if err := s.copyFrom(ctx, s.leaderClient); err != nil {
 			return fmt.Errorf("RecoverIfNeeded: apply snapshot: %w", err)
 		}
 		log.Printf("RecoverIfNeeded: snapshot recovery completed successfully. Node synced at seq=%d.", s.GetSeqNum())
@@ -235,17 +362,10 @@ func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
 	return nil
 }
 
-// replicateAsync fans out the log entry to all followers in background goroutines.
-// Failures are logged but do not block the caller (fire-and-forget).
-func (s *Shard) replicateAsync(entry LogEntry) {
-	for _, follower := range s.followers {
-		go func(f NodeClient) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := f.ReplicateEntry(ctx, entry); err != nil {
-				log.Printf("replication to follower failed (seq=%d key=%q): %v",
-					entry.SeqNum, entry.Key, err)
-			}
-		}(follower)
+// replicate queues an entry for every follower. It does not wait for them.
+// Callers hold writeMu.
+func (s *Shard) replicate(entry LogEntry) {
+	for _, r := range s.replicators {
+		r.enqueue(entry)
 	}
 }

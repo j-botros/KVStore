@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	grpcstatus "google.golang.org/grpc/status"
 )
 
@@ -22,23 +23,25 @@ import (
 // receiver finds it from the key.
 type NodeClientAdapter struct {
 	client  KVStoreClient
+	selfID  string // ID of this node, sent along with replicated entries
 	shardID string
 }
 
 var _ coordinator.NodeClient = (*NodeClientAdapter)(nil)
 
-// NewNodeClientAdapter connects to addr and returns an adapter ready for use.
-func NewNodeClientAdapter(addr string) (*NodeClientAdapter, error) {
+// NewNodeClientAdapter connects node selfID to the node at addr and returns an
+// adapter ready for use.
+func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, err
 	}
-	return &NodeClientAdapter{client: NewKVStoreClient(conn)}, nil
+	return &NodeClientAdapter{client: NewKVStoreClient(conn), selfID: selfID}, nil
 }
 
 // ForShard returns an adapter for one shard that shares this one's connection.
 func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
-	return &NodeClientAdapter{client: a.client, shardID: shardID}
+	return &NodeClientAdapter{client: a.client, selfID: a.selfID, shardID: shardID}
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
@@ -78,7 +81,8 @@ func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error
 }
 
 func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinator.LogEntry) error {
-	resp, err := a.client.ReplicateEntry(withShardID(ctx, a.shardID), &ReplicateEntryRequest{
+	ctx = metadata.AppendToOutgoingContext(withShardID(ctx, a.shardID), nodeIDKey, a.selfID)
+	resp, err := a.client.ReplicateEntry(ctx, &ReplicateEntryRequest{
 		Entry: &LogEntry{
 			SeqNum:    entry.SeqNum,
 			Operation: entry.Operation,

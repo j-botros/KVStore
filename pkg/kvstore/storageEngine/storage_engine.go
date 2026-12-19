@@ -1,7 +1,6 @@
 package storageengine
 
 import (
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -155,6 +154,11 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 //   - Throws errors if reading the WAL directory fails, rebuilding SSTables fails, or replaying WALs fails.
 func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
+
+	// Step 0: Finish replacing the data if a snapshot was being installed.
+	if err := installSnapshot(dir); err != nil {
+		return nil, fmt.Errorf("rebuildEngine: installSnapshot: %w", err)
+	}
 
 	// Step 1: Recover SSTable state.
 	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(dir, l0Capacity, growthFactor, crcTable)
@@ -350,32 +354,13 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	old, err := e.getLocked(key)
-	isNew := errors.Is(err, ErrKeyNotFound) // an unreadable old value can still be replaced
-
-	seq := e.nextSeq
-	// Update WAL
-	err = e.active.wal.writeLog(key, value, false, seq)
-	if err != nil {
+	en := Entry{Seq: e.nextSeq, Key: key, Value: value}
+	if err := e.active.wal.writeEntries([]Entry{en}); err != nil {
 		return err
 	}
 	e.nextSeq++
-
-	// Push to Memtable
-	e.active.memtable.insert(key, value, seq)
-	if isNew {
-		e.keysTotal.Add(1)
-		e.dataBytes.Add(int64(len(key) + len(value)))
-	} else {
-		e.dataBytes.Add(int64(len(value) - len(old)))
-	}
-
-	// Flush if Memtable is full
-	if e.active.memtable.sizeBytes >= e.memCapacity {
-		e.rotateLocked()
-		go func() { _ = e.flushImmutables() }()
-	}
-
+	e.insertLocked(en)
+	e.flushIfFullLocked()
 	return nil
 }
 
@@ -395,30 +380,17 @@ func (e *StorageEngine) Delete(key string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	old, err := e.getLocked(key)
-	if err != nil {
+	if _, err := e.getLocked(key); err != nil {
 		return err
 	}
 
-	seq := e.nextSeq
-	// Update WAL
-	err = e.active.wal.writeLog(key, []byte{}, true, seq)
-	if err != nil {
+	en := Entry{Seq: e.nextSeq, Key: key, Tombstone: true}
+	if err := e.active.wal.writeEntries([]Entry{en}); err != nil {
 		return err
 	}
 	e.nextSeq++
-
-	// Delete from Memtable
-	e.active.memtable.delete(key, seq)
-	e.keysTotal.Add(-1)
-	e.dataBytes.Add(-int64(len(key) + len(old)))
-
-	// Flush if Memtable is full
-	if e.active.memtable.sizeBytes >= e.memCapacity {
-		e.rotateLocked()
-		go func() { _ = e.flushImmutables() }()
-	}
-
+	e.insertLocked(en)
+	e.flushIfFullLocked()
 	return nil
 }
 

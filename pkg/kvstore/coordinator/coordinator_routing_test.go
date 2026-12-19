@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"slices"
 	"sync"
@@ -121,6 +120,7 @@ func (cc coordClient) GetSeqNum(ctx context.Context) (uint64, error) {
 }
 func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
 	var batch []LogEntry
+	seq := cc.c.shards[0].GetSeqNum() // before the scan, like the server
 	err := cc.c.shards[0].Scan(func(k string, v []byte) error {
 		batch = append(batch, LogEntry{Key: k, Value: slices.Clone(v)})
 		if len(batch) >= 500 {
@@ -134,7 +134,7 @@ func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func
 	if err != nil {
 		return err
 	}
-	return onChunk(cc.c.shards[0].GetSeqNum(), batch, true)
+	return onChunk(seq, batch, true)
 }
 
 func mustGet(t *testing.T, c *Coordinator, key string) string {
@@ -777,34 +777,79 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 	}
 }
 
-// When the engine fails while applying a chunk, ApplySnapshot must stop and
-// return the error, and a failing final chunk must not adopt the donor seq.
-// The engine is made to fail by removing its WAL directory (every Put opens
-// data/wal/<n>.log with O_CREATE, which fails once the parent is gone).
-func TestApplySnapshot_EngineErrorStopsAndReturns(t *testing.T) {
+// When the engine fails while receiving a snapshot, ApplySnapshot must return the
+// error and the shard must keep its old data and sequence number. The engine is
+// made to fail by putting a file where the incoming snapshot's directory is.
+func TestApplySnapshot_EngineErrorKeepsOldData(t *testing.T) {
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
-
-	if err := c.shards[0].ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false); err != nil {
+	s := c.shards[0]
+	if err := engine.Put("a", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false); err != nil {
 		t.Fatalf("first chunk: %v", err)
 	}
-	if err := os.RemoveAll("data/wal"); err != nil {
+	if err := os.RemoveAll("data/snapshot.tmp"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile("data/snapshot.tmp", nil, 0644); err != nil {
 		t.Fatal(err)
 	}
 
-	err := c.shards[0].ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}, {Key: "c", Value: []byte("3")}}, true)
-	if !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("ApplySnapshot with failing engine: err = %v, want an fs.ErrNotExist error from the WAL", err)
+	if err := s.ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true); err == nil {
+		t.Fatal("ApplySnapshot with failing engine: err = nil, want an error")
 	}
-	if got := c.shards[0].GetSeqNum(); got != 0 {
-		t.Fatalf("seq after failed final chunk = %d, want 0 (snapshot incomplete)", got)
+	if got := s.GetSeqNum(); got != 1 {
+		t.Errorf("seq after failed snapshot = %d, want 1", got)
 	}
-	for _, k := range []string{"b", "c"} {
-		if v, err := engine.Get(k); !errors.Is(err, storageengine.ErrKeyNotFound) {
-			t.Errorf("Get(%s) after failed chunk = (%q, %v), want ErrKeyNotFound", k, v, err)
+	if got := mustGet(t, c, "a"); got != "old" {
+		t.Errorf("Get(a) = %q, want old", got)
+	}
+	if _, err := c.Get(context.Background(), "b"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(b) err = %v, want ErrNotFound", err)
+	}
+
+	// The next attempt starts over and succeeds.
+	if err := s.ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true); err != nil {
+		t.Fatalf("second attempt: %v", err)
+	}
+	if got := s.GetSeqNum(); got != 42 {
+		t.Errorf("seq after second attempt = %d, want 42", got)
+	}
+}
+
+// An entry sent twice must not be applied twice: by then the key may have a newer
+// value.
+func TestReplicateEntry_SkipsDuplicates(t *testing.T) {
+	c, _ := newTestCoord(t, coordOpts{isLeader: false})
+	first := LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: []byte("v1")}
+	for _, e := range []LogEntry{first, {SeqNum: 2, Operation: "PUT", Key: "k", Value: []byte("v2")}, first} {
+		if err := c.shards[0].ReplicateEntry(e); err != nil {
+			t.Fatalf("seq %d: %v", e.SeqNum, err)
 		}
 	}
-	if v, err := engine.Get("a"); err != nil || string(v) != "1" {
-		t.Errorf("Get(a) from the earlier successful chunk = (%q, %v), want 1", v, err)
+	if got := mustGet(t, c, "k"); got != "v2" {
+		t.Errorf("Get(k) = %q, want v2", got)
+	}
+	if got := c.shards[0].GetSeqNum(); got != 2 {
+		t.Errorf("seq = %d, want 2", got)
+	}
+}
+
+// A snapshot that stops before its final batch must fail, not pass as complete.
+func TestRecoverIfNeeded_TruncatedSnapshotFails(t *testing.T) {
+	leader := &mockNodeClient{
+		getSeqNumFunc: func(context.Context) (uint64, error) { return 5, nil },
+		replaySnapshotFunc: func(_ context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
+			return onChunk(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false)
+		},
+	}
+	c, _ := newTestCoord(t, coordOpts{isLeader: false, leaderClient: leader})
+	if err := c.RecoverIfNeeded(context.Background()); err == nil {
+		t.Error("RecoverIfNeeded = nil after a truncated snapshot, want an error")
+	}
+	if _, err := c.Get(context.Background(), "a"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get(a) err = %v, want ErrNotFound", err)
 	}
 }
 
