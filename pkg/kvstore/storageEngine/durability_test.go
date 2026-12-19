@@ -481,3 +481,34 @@ func truncate(t *testing.T, path string, size int64) {
 		t.Fatal(err)
 	}
 }
+
+/* ====================================================================================
+	COUNTS
+==================================================================================== */
+
+// The live key count and data size stay exact through every layer and a restart.
+func TestStats_LiveKeysAndBytes(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	check := func(stage string, keys, size int64) {
+		t.Helper()
+		if st := e.Stats(); st.KeysTotal != keys || st.DataBytes != size {
+			t.Errorf("%s: keys = %d, bytes = %d; want %d, %d", stage, st.KeysTotal, st.DataBytes, keys, size)
+		}
+	}
+	mustPut(t, e, "a", "1")
+	mustPut(t, e, "bb", "22")
+	check("two keys", 2, 6)
+	toL1(t, e)
+	mustPut(t, e, "a", "longer") // overwrites a value in L1
+	check("overwrite", 2, 11)
+	if err := e.Delete("bb"); err != nil { // deletes a value in L1
+		t.Fatal(err)
+	}
+	if err := e.Delete("bb"); !errors.Is(err, ErrKeyNotFound) {
+		t.Errorf("second Delete err = %v, want ErrKeyNotFound", err)
+	}
+	check("delete", 1, 7)
+	e = openTest(t, dir)
+	check("after restart", 1, 7)
+}

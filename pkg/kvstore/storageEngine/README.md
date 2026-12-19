@@ -13,14 +13,19 @@ The `storageEngine` package is the core of KVStore. It implements a highly concu
 To return the most recent version of a key, the storage engine queries components in order of "newest" to "oldest":
 1. **Active Memtable**: Checked first.
 2. **Immutable Memtables**: Checked from newest to oldest if a flush is currently in progress.
-3. **SSTables (L0 -> Ln)**: Disk files are queried level-by-level. A **Bloom Filter** is checked first to quickly skip files that do not contain the key. If the bloom filter matches, a binary search is performed on the SSTable's index to locate the exact data block on disk.
+3. **SSTables (L0 -> Ln)**: Disk files are queried level-by-level. A binary search is performed on the SSTable's index to locate the exact data block on disk.
 
 ### Flushes
 1. **Rotation**: The active Memtable is rotated into a queue of *immutable memtables* and a fresh active Memtable and WAL are created.
 2. **Disk I/O**: The immutable memtable is written to disk as a new Sorted String Table (SSTable) at **Level 0 (L0)**.
 3. **Cleanup**: Once the SSTable is safely on disk, the immutable memtable is discarded and its associated WAL file is deleted.
 
-*(Note: Failed background flushes are currently logged but not retried; adding a retry mechanism is considered for future fault tolerance improvements to prevent unbounded immutables growth.)*
+Flushes run one at a time, oldest memtable first. A failed flush keeps its memtable and WAL, and the next flush tries it again. Flushes that were pending when the process stopped resume on startup.
+
+### Crash safety and corruption
+- `manifest.json` lists the SSTables that hold the engine's data. New SSTables are written to `.tmp` files, renamed, and take effect only when the manifest is atomically replaced. On startup, files the manifest does not list are deleted.
+- A WAL is cut at its first unreadable record, and the discarded bytes are kept in `<n>.log.corrupt`.
+- A corrupt SSTable is renamed to `<n>.sst.corrupt` and its readable entries are written to a new file. `Damaged()` reports that entries may be missing, so a replica knows to copy the data again from a peer.
 
 ### Compaction
 - As SSTables accumulate in Level 0 and beyond, levels exceed their capacity limits.
@@ -39,6 +44,12 @@ The orchestrator of the entire system. It ties the WAL, Memtable, and SSTables t
   - `Get(key)`: Orchestrates the cascading read logic.
   - `Flush()`: Rotates the active memtable and safely converts it into an L0 SSTable.
   - `Compact(srcSst)`: Atomically merges an SSTable with its overlapping counterparts in the next level down.
+
+### `manifest.go`
+Reads and atomically replaces `manifest.json`.
+
+### `corruption.go`
+Recovers the readable entries of corrupt SSTables and reports damage.
 
 ### `memtable.go`
 An in-memory, thread-safe (via external engine locks) Skip List implementation that maintains keys in sorted order.
@@ -63,7 +74,7 @@ The heavy-lifter for disk I/O, binary searching, and leveled compaction logic.
   - `sst.compact()`: The core two-pointer merge algorithm for merging multiple sorted SST streams.
 
 ### `bloom_filter.go`
-A space-efficient probabilistic data structure used inside each SSTable to prevent unnecessary, expensive disk reads for keys that don't exist in that file.
+A space-efficient probabilistic data structure used inside each SSTable to prevent unnecessary, expensive disk reads for keys that don't exist in that file. **It currently has no effect** because `numHashes` is never set; see `docs/ROADMAP.md`.
 - **Key Structs**: `bloomFilter`.
 
 ### `engine_errors.go`
@@ -98,7 +109,7 @@ go test ./pkg/kvstore/storageEngine -run 'TestStorageEngine|TestRebuildEngine|Te
 go test ./pkg/kvstore/storageEngine -run TestScan_SortedOrder -v -count=1
 ```
 
-Tests that touch disk call `setupTestDir(t)`, which changes the working directory into a temp dir, because the WAL and SSTables use relative `data/` paths. Don't mark those tests `t.Parallel()`.
+Tests that touch disk call `setupTestDir(t)`, which changes the working directory into a temp dir, because they open the engine in a relative `data/` directory. Don't mark those tests `t.Parallel()`.
 
 ---
 

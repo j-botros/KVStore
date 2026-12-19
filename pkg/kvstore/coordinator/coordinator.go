@@ -114,6 +114,7 @@ func (c *Coordinator) Stats() storageengine.StorageEngineStats {
 		total.WalSizeBytes += st.WalSizeBytes
 		total.SstableDiskUsageBytes += st.SstableDiskUsageBytes
 		total.KeysTotal += st.KeysTotal
+		total.DataBytes += st.DataBytes
 		total.CompactionRunsTotal += st.CompactionRunsTotal
 		total.FlushRunsTotal += st.FlushRunsTotal
 	}

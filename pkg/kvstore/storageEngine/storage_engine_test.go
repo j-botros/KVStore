@@ -548,15 +548,18 @@ func TestStorageEngine_Put_TriggersAutoFlush(t *testing.T) {
 // The tombstone ends up in the SST and ErrKeyNotFound is still returned for
 // the deleted key.
 func TestStorageEngine_Delete_TriggersAutoFlush(t *testing.T) {
-	// memCapacity = 1 byte: the first Delete will always exceed it.
+	// memCapacity = 1 byte: every write exceeds it.
 	e := newTestEngineWithMemCapacity(t, 1)
 
-	// Delete a never-inserted key: a tombstone node is created, sizeBytes grows.
+	if err := e.Put("ghost", []byte("boo")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
 	if err := e.Delete("ghost"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if !waitForL0Count(e, 1) {
+	// One SST for the Put and one for the Delete.
+	if !waitForL0Count(e, 2) {
 		t.Fatal("timed out: auto-flush did not produce an SST in L0 within 2s")
 	}
 

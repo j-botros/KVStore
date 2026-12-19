@@ -1,6 +1,7 @@
 package storageengine
 
 import (
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -42,7 +43,8 @@ type StorageEngine struct {
 
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
-	keysTotal      atomic.Int64
+	keysTotal      atomic.Int64 // live keys
+	dataBytes      atomic.Int64 // total size of live keys and values
 }
 
 // newStorageEngine creates a fresh storage engine with empty data directories.
@@ -250,6 +252,16 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		// mu and compacting are ready to use with their zero values
 	}
 	e.flushedSeq.Store(maxSstSeq)
+
+	// The counts are not stored, so take them from the data.
+	err = e.Scan(func(key string, value []byte) error {
+		e.keysTotal.Add(1)
+		e.dataBytes.Add(int64(len(key) + len(value)))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rebuildEngine: count keys: %w", err)
+	}
 	return e, nil
 }
 
@@ -299,7 +311,11 @@ func (e *StorageEngine) Get(key string) (value []byte, err error) {
 	// Concurrent Reads allowed; No Writes during Reads
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.getLocked(key)
+}
 
+// getLocked is Get for callers that hold e.mu.
+func (e *StorageEngine) getLocked(key string) (value []byte, err error) {
 	// Search the memtables from newest to oldest. The first entry found decides,
 	// even if it is a tombstone.
 	n := e.active.memtable.find(key)
@@ -334,9 +350,12 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	old, err := e.getLocked(key)
+	isNew := errors.Is(err, ErrKeyNotFound) // an unreadable old value can still be replaced
+
 	seq := e.nextSeq
 	// Update WAL
-	err := e.active.wal.writeLog(key, value, false, seq)
+	err = e.active.wal.writeLog(key, value, false, seq)
 	if err != nil {
 		return err
 	}
@@ -344,7 +363,12 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 
 	// Push to Memtable
 	e.active.memtable.insert(key, value, seq)
-	e.keysTotal.Add(1)
+	if isNew {
+		e.keysTotal.Add(1)
+		e.dataBytes.Add(int64(len(key) + len(value)))
+	} else {
+		e.dataBytes.Add(int64(len(value) - len(old)))
+	}
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
@@ -364,15 +388,21 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 //   - error: An error if the deletion operation fails.
 //
 // Errors:
+//   - ErrKeyNotFound: Thrown if the key does not exist. Nothing is written.
 //   - Throws errors if writing the tombstone to the WAL fails.
 func (e *StorageEngine) Delete(key string) error {
 	// No concurrent Writes allowed; No Reads during Writes
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	old, err := e.getLocked(key)
+	if err != nil {
+		return err
+	}
+
 	seq := e.nextSeq
 	// Update WAL
-	err := e.active.wal.writeLog(key, []byte{}, true, seq)
+	err = e.active.wal.writeLog(key, []byte{}, true, seq)
 	if err != nil {
 		return err
 	}
@@ -381,6 +411,7 @@ func (e *StorageEngine) Delete(key string) error {
 	// Delete from Memtable
 	e.active.memtable.delete(key, seq)
 	e.keysTotal.Add(-1)
+	e.dataBytes.Add(-int64(len(key) + len(old)))
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
@@ -907,6 +938,7 @@ type StorageEngineStats struct {
 	WalSizeBytes          uint64
 	SstableDiskUsageBytes uint64
 	KeysTotal             int64
+	DataBytes             int64 // total size of live keys and values
 	CompactionRunsTotal   uint64
 	FlushRunsTotal        uint64
 }
@@ -932,6 +964,7 @@ func (e *StorageEngine) Stats() StorageEngineStats {
 		WalSizeBytes:          walSize,
 		SstableDiskUsageBytes: sstSize,
 		KeysTotal:             e.keysTotal.Load(),
+		DataBytes:             e.dataBytes.Load(),
 		CompactionRunsTotal:   e.compactionRuns.Load(),
 		FlushRunsTotal:        e.flushRuns.Load(),
 	}
