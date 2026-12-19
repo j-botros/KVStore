@@ -42,7 +42,7 @@ Bug numbers (B-n) match the tags in the test suites.
 ## 6. Observability — `feature/6-observability`
 - [x] 6.1 Replication lag, total disk usage and key-value size metrics
 - [x] 6.2 Structured JSON logs for failures, recovery, flush and compaction
-- [ ] 6.3 Service info reports the node ID (B-I13)
+- [x] 6.3 Service info reports the node ID (B-I13)
 
 ## 7. Deployment — `feature/7-deployment`
 - [ ] 7.1 Node identity, data directory and config path from the environment
