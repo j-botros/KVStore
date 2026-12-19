@@ -51,10 +51,11 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 7.4 Dockerfile
 - [x] 7.5 Kubernetes manifests
 
+## 8. Bug fixes — `fix/shutdown-and-bloom-filters`
+- [x] 8.1 Shutdown no longer cuts off requests on open connections
+- [ ] 8.2 Bloom filters spare lookups of absent keys the disk read
+
 ## Not planned here
 - Automatic leader election (listed as future work in the design)
 - Authentication and TLS between nodes
 - Idempotency keys for client writes
-- Bloom filters have no effect: `numHashes` is never set, so every lookup reads the
-  SSTable. Results are correct but slower. A fix has to treat the empty filters in
-  existing files as "may contain anything".

@@ -3,7 +3,6 @@ package kvstore
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -34,6 +33,11 @@ func NewKVStore(storeCtrl *ctrl.StoreController, monitoringCtrl *ctrl.Monitoring
 
 // shutdownTimeout bounds how long each server waits for running requests.
 const shutdownTimeout = 10 * time.Second
+
+// drainTime is how long open client connections are still served after the node
+// stopped accepting new ones. Closing a connection that looks idle can cut off a
+// request that is just arriving, so clients are first asked to close it themselves.
+const drainTime = time.Second
 
 // Start runs the gRPC server, then beforeHTTP, then the HTTP server. When ctx ends
 // it stops accepting requests, finishes the running ones and returns nil. It
@@ -86,10 +90,20 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 	})
 
 	// 3. Start the HTTP server and wait until the node has to stop
-	server := &http.Server{Addr: fmt.Sprintf(":%d", httpPort), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	httpLis, err := net.Listen("tcp", fmt.Sprintf(":%d", httpPort))
+	if err != nil {
+		return fmt.Errorf("failed to listen on HTTP port %d: %w", httpPort, err)
+	}
+	server := &http.Server{ReadHeaderTimeout: 10 * time.Second}
+	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if ctx.Err() != nil {
+			w.Header().Set("Connection", "close")
+		}
+		mux.ServeHTTP(w, r)
+	})
 	go func() {
 		slog.Info("HTTP server listening", "port", httpPort)
-		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		if err := server.Serve(httpLis); ctx.Err() == nil {
 			failed <- fmt.Errorf("HTTP server: %w", err)
 		}
 	}()
@@ -102,6 +116,8 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 
 	// Client requests may still need the gRPC side, so that stops last.
 	slog.Info("shutting down")
+	httpLis.Close()
+	time.Sleep(drainTime)
 	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(stopCtx); err != nil {
