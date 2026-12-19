@@ -4,6 +4,8 @@ gRPC transport between KVStore nodes. `GRPCServer` serves the `KVStore` service 
 
 `kvstore.pb.go` and `kvstore_grpc.pb.go` are generated from `kvstore.proto`; regenerate them with `protoc` rather than editing them by hand.
 
+Some values travel as gRPC metadata and are not in `kvstore.proto`; `metadata.go` defines them: the shard ID, the sender's node ID, the log's term, whether a `Replay` holds only missing entries, and how often a request was forwarded. A request forwarded more than twice is refused, because then the nodes' configs disagree.
+
 ---
 
 ## Testing

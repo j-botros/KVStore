@@ -1,13 +1,16 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	coordinator "kvstore/pkg/kvstore/coordinator"
 	"log/slog"
 	"net/http"
 	"time"
+	"unicode/utf8"
 )
 
 // StoreTimeouts holds the per-operation deadline for HTTP handlers.
@@ -32,6 +35,7 @@ func NewStoreController(coordinator *coordinator.Coordinator, timeouts StoreTime
 func (c *StoreController) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /kv/{key}", c.handleGet)
 	mux.HandleFunc("POST /kv", c.handlePut)
+	mux.HandleFunc("PUT /kv/{key}", c.handlePutRaw)
 	mux.HandleFunc("DELETE /kv/{key}", c.handleDelete)
 }
 
@@ -78,6 +82,17 @@ func (c *StoreController) handleGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Header.Get("Accept") == rawContentType {
+		w.Header().Set("Content-Type", rawContentType)
+		w.Write(value)
+		return
+	}
+	if !utf8.Valid(value) {
+		// JSON strings cannot hold this value. Say so instead of changing it.
+		http.Error(w, "the value is not text; request it with Accept: "+rawContentType, http.StatusNotAcceptable)
+		return
+	}
+
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 
@@ -91,12 +106,34 @@ func (c *StoreController) handleGet(w http.ResponseWriter, r *http.Request) {
 // ("\u0000"), so this admits every value up to coordinator.MaxEntryBytes.
 const maxBodyBytes = 6*coordinator.MaxEntryBytes + 1024
 
+// rawContentType in a GET request's Accept header asks for the value as it is.
+const rawContentType = "application/octet-stream"
+
 type putRequest struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
 }
 
+// handlePut stores a value sent as JSON. The value must be text.
 func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
+	c.put(w, r, maxBodyBytes, func(body []byte) (string, []byte, error) {
+		var req putRequest
+		if err := json.NewDecoder(bytes.NewReader(body)).Decode(&req); err != nil {
+			return "", nil, errors.New("failed to read body")
+		}
+		return req.Key, []byte(req.Value), nil
+	})
+}
+
+// handlePutRaw stores the request body unchanged, so it can be any bytes.
+func (c *StoreController) handlePutRaw(w http.ResponseWriter, r *http.Request) {
+	c.put(w, r, coordinator.MaxEntryBytes, func(body []byte) (string, []byte, error) {
+		return r.PathValue("key"), body, nil
+	})
+}
+
+// put stores the key and value that parse finds in the request body.
+func (c *StoreController) put(w http.ResponseWriter, r *http.Request, maxBody int64, parse func([]byte) (string, []byte, error)) {
 	start := time.Now()
 	defer func() {
 		PutLatencyMs.Observe(float64(time.Since(start).Milliseconds()))
@@ -106,8 +143,7 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), c.timeouts.Put)
 	defer cancel()
 
-	var body putRequest
-	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if tooBig := new(http.MaxBytesError); errors.As(err, &tooBig) {
 		http.Error(w, "request body is too large", http.StatusRequestEntityTooLarge)
 		return
@@ -115,18 +151,22 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to read body", http.StatusBadRequest)
 		return
 	}
-	if body.Key == "" {
+	key, value, err := parse(body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if key == "" {
 		http.Error(w, "key is required", http.StatusBadRequest)
 		return
 	}
 
-	err = c.coordinator.Put(ctx, body.Key, []byte(body.Value))
-	if err != nil {
+	if err := c.coordinator.Put(ctx, key, value); err != nil {
 		writeError(w, err, "failed to put key-value")
 		return
 	}
-	KeySizeBytes.Observe(float64(len(body.Key)))
-	ValueSizeBytes.Observe(float64(len(body.Value)))
+	KeySizeBytes.Observe(float64(len(key)))
+	ValueSizeBytes.Observe(float64(len(value)))
 
 	w.WriteHeader(http.StatusOK)
 }

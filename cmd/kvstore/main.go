@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"kvstore/pkg/kvstore"
@@ -10,8 +11,10 @@ import (
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 	"log/slog"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
+	"syscall"
 	"time"
 )
 
@@ -23,15 +26,17 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	// Read the config file
-	configFile, err := os.ReadFile("config.yaml")
+	configPath := cmp.Or(os.Getenv("CONFIG_PATH"), "config.yaml")
+	configFile, err := os.ReadFile(configPath)
 	if err != nil {
-		fatal("Failed to read config.yaml", err)
+		fatal("Failed to read "+configPath, err)
 	}
 
 	config, err := loadConfig(configFile)
 	if err != nil {
 		fatal("Startup failed", err)
 	}
+	config = applyEnv(config, os.Getenv)
 	slog.SetDefault(slog.With("node", config.Server.NodeId))
 
 	coord, err := buildCoordinator(config)
@@ -71,18 +76,22 @@ func main() {
 	// Peers may need this node to recover, and this node may need them, so recovery
 	// starts once the gRPC server is up. Clients are let in when it is done, or
 	// after a while in any case: shards that are ready can then be used already.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 	recoverShards := func() {
 		coord.Start()
-		ctx, cancel := context.WithTimeout(context.Background(), maxStartupWait)
+		ctx, cancel := context.WithTimeout(ctx, maxStartupWait)
 		defer cancel()
 		if err := coord.WaitReady(ctx); err != nil {
 			slog.Warn("serving clients before recovery is complete", "error", err)
 		}
 	}
-	err = kvstore.Start(config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
+	err = kvstore.Start(ctx, config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
 	if err != nil {
-		fatal("Server failed to start", err)
+		fatal("Server failed", err)
 	}
+	coord.Close() // waits for running flushes and compactions
+	slog.Info("stopped")
 }
 
 func fatal(msg string, err error) {

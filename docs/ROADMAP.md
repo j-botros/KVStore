@@ -45,11 +45,11 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 6.3 Service info reports the node ID (B-I13)
 
 ## 7. Deployment — `feature/7-deployment`
-- [ ] 7.1 Node identity, data directory and config path from the environment
-- [ ] 7.2 Graceful shutdown on SIGTERM
-- [ ] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
-- [ ] 7.4 Dockerfile
-- [ ] 7.5 Kubernetes manifests
+- [x] 7.1 Node identity, data directory and config path from the environment
+- [x] 7.2 Graceful shutdown on SIGTERM
+- [x] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
+- [x] 7.4 Dockerfile
+- [x] 7.5 Kubernetes manifests
 
 ## Not planned here
 - Automatic leader election (listed as future work in the design)

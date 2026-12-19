@@ -655,3 +655,45 @@ func TestMetrics_SizesAndDiskUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTP_BinaryValues(t *testing.T) {
+	h := newServer(t, srvOpts{isLeader: true})
+	value := "\x00\xff\xfe\r\n\x80 end"
+	wantStatus(t, do(t, h, "PUT", "/kv/bin", value), 200, "PUT")
+
+	req := httptest.NewRequest("GET", "/kv/bin", nil)
+	req.Header.Set("Accept", "application/octet-stream")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.String() != value || rec.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Errorf("raw GET = %d %q (%s), want the value unchanged", rec.Code, rec.Body, rec.Header().Get("Content-Type"))
+	}
+	wantStatus(t, do(t, h, "GET", "/kv/bin", ""), 406, "JSON GET of a binary value")
+
+	// Text is available both ways, whichever way it was written.
+	wantStatus(t, do(t, h, "PUT", "/kv/a%2Fb", "text"), 200, "PUT of a key with a slash")
+	var got map[string]string
+	json.Unmarshal(do(t, h, "GET", "/kv/a%2Fb", "").Body.Bytes(), &got)
+	if got["key"] != "a/b" || got["value"] != "text" {
+		t.Errorf("JSON GET = %v", got)
+	}
+	wantStatus(t, do(t, h, "PUT", "/kv/big", strings.Repeat("v", coordinator.MaxEntryBytes+1)), 413, "PUT over the limit")
+}
+
+type readyStub struct {
+	StatsSource
+	ready bool
+}
+
+func (s readyStub) ReplicationStatus() []coordinator.ShardStatus {
+	return []coordinator.ShardStatus{{ShardID: "a", Ready: true}, {ShardID: "b", Ready: s.ready}}
+}
+
+func TestHealthEndpoints(t *testing.T) {
+	for ready, want := range map[bool]int{true: 200, false: 503} {
+		mux := http.NewServeMux()
+		(&MonitoringController{source: readyStub{ready: ready}}).RegisterRoutes(mux)
+		wantStatus(t, do(t, mux, "GET", "/healthz", ""), 200, "healthz")
+		wantStatus(t, do(t, mux, "GET", "/readyz", ""), want, "readyz")
+	}
+}

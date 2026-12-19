@@ -123,3 +123,15 @@ func resolveTopology(cfg config, nodeID string) topology {
 	}
 	return t
 }
+
+// applyEnv overrides the settings that differ between nodes, so that all nodes of
+// a cluster can share one config file.
+func applyEnv(cfg config, getenv func(string) string) config {
+	if id := getenv("NODE_ID"); id != "" {
+		cfg.Server.NodeId = id
+	}
+	if dir := getenv("DATA_DIR"); dir != "" {
+		cfg.Server.DataDir = dir
+	}
+	return cfg
+}

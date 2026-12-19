@@ -33,6 +33,7 @@ Every node belongs to every shard.
 | `i5_recovery_test.go` | wiped follower (1201 keys, three `Replay` chunks), follower behind across deletes, seq nums, wiped leader, most up-to-date donor |
 | `i6_failures_test.go` | shard leader down, leader down, frozen leader vs. timeouts, bad config exits non-zero (not gated on boot) |
 | `i7_concurrency_test.go` | concurrent clients, `/metrics`, `kv_keys_total`, opt-in soak |
+| `i8_deployment_test.go` | identity from environment variables, graceful shutdown under load |
 
 ## Running
 
@@ -56,4 +57,4 @@ KVSTORE_SOAK_DURATION=10m go test -tags integration ./test/integration -run Soak
 KVSTORE_IT_RACE=1 go test -tags integration ./test/integration/... -count=1 -v
 ```
 
-Data races in the binary appear as `WARNING: DATA RACE` in the failing node's log. SIGTERM is not handled by the binary (no graceful shutdown), so `term()` and `kill()` differ only in the signal.
+Data races in the binary appear as `WARNING: DATA RACE` in the failing node's log. `term()` is a graceful shutdown; `kill()` is a crash.

@@ -168,8 +168,23 @@ func NewMonitoringController(source StatsSource) *MonitoringController {
 	return mc
 }
 
-// RegisterRoutes mounts the /metrics endpoint.
+// RegisterRoutes mounts the /metrics endpoint and the health checks.
 func (mc *MonitoringController) RegisterRoutes(mux *http.ServeMux) {
+	// Healthy: the process responds. Restarting it would not speed up a recovery.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) })
+	// Ready: every shard on this node serves requests.
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if rs, ok := mc.source.(ReplicationSource); ok {
+			for _, s := range rs.ReplicationStatus() {
+				if !s.Ready {
+					http.Error(w, "shard "+s.ShardID+" is recovering", http.StatusServiceUnavailable)
+					return
+				}
+			}
+		}
+		w.Write([]byte("ok\n"))
+	})
+
 	// Wrap the default handler with a before-scrape refresh of all Gauge metrics.
 	mux.Handle("/metrics", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mc.refreshGauges()

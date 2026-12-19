@@ -18,98 +18,74 @@ The coordinator layer **never imports** `interface/grpc` or `interface/http`. Tr
 
 | File | Purpose |
 |---|---|
-| `coordinator.go` | `Coordinator` struct, constructor, `Get` / `Put` / `Delete`, `NodeClient` interface |
-| `coordinator_errors.go` | Sentinel errors (`ErrNotFound`, `ErrReadOnly`) |
+| `coordinator.go` | `Coordinator`: picks the shard for a key, or passes the request on; `NodeClient` interface |
+| `shard.go` | `Shard`: this node's copy of one shard, with its own storage engine |
+| `shard_router.go` | `ShardRouter`: finds nodes for shards this node does not hold |
+| `replicator.go` | Sends a leader's writes to one follower, in order |
+| `recovery.go` | Brings a shard that is behind, empty or damaged up to date |
+| `replication_stats.go` | Replication state for metrics and the readiness check |
+| `log_entry.go` | `LogEntry`, the unit of replication, and its size limit |
+| `coordinator_errors.go` | Sentinel errors |
 
 ---
 
 ## Key Concepts
 
-### Sharding and key ownership
+### Shards
 
-Each node is responsible for a **contiguous key range** defined by `minKey` and `maxKey` in `config.yaml`. `ownsKey(key)` determines whether a key belongs to this node:
-
-```
-minKey == ""  →  no lower bound (owns everything before maxKey)
-maxKey == ""  →  no upper bound (owns everything from minKey onwards)
-```
-
-The **upper bound is exclusive**: a key equal to `maxKey` belongs to the *next* shard. This ensures adjacent shard boundaries never leave gaps (e.g. `"Hello"` is correctly captured by a shard ending at `"I"`).
-
-### Leader vs. follower
-
-Each shard has one **leader** and zero or more **followers**:
-
-- **Leader** — accepts reads and writes for its key range.
-- **Follower** — accepts reads only. Writes return `ErrReadOnly`. Followers receive writes via `ReplicateEntry` from the leader (see TODO below).
-
-`isLeader` is resolved at startup from `config.yaml` and injected into the coordinator via `NewCoordinator`.
+A shard is a key range. The lower bound is inclusive and the **upper bound is exclusive**; an empty bound means no limit. Each shard has one leader and any number of followers, all fixed in `config.yaml`. A node can lead some shards and follow others, and keeps a separate storage engine for each.
 
 ### `NodeClient` interface
 
-`Coordinator` needs to communicate with other nodes (for request forwarding) without importing the `interface/grpc` package — that would create an import cycle since `interface/grpc` already imports `coordinator`.
-
-The solution is **dependency inversion**: `coordinator` defines the `NodeClient` interface describing what it needs; the concrete `NodeClientAdapter` in `interface/grpc` satisfies it. `main.go` wires them together.
-
-```
-interface/grpc (NodeClientAdapter) ──implements──▶ coordinator.NodeClient
-```
+`coordinator` defines the `NodeClient` interface describing what it needs from other nodes; `NodeClientAdapter` in `interface/grpc` implements it and `main.go` wires them together. Importing `interface/grpc` here would create an import cycle.
 
 ---
 
-## How Requests Flow Through the Coordinator Layer
+## Requests
 
-### Read (`Get`)
+| | This node leads the shard | This node follows it | This node does not hold it |
+|---|---|---|---|
+| **Read** | local | local; from the leader while recovering | any node of the shard, round-robin; the next one if it is unavailable |
+| **Write** | local, then replicated | passed on to the leader | passed on to the leader |
 
-```
-caller
-  │
-  ▼
-coordinator.Get(key)
-  │
-  ├── ownsKey? ──NO──▶ nodeClient.ForwardGet(key)  ──▶  peer node
-  │
-  └── YES
-        │
-        ▼
-      storageEngine.Get(key)
-        │
-        ├── ErrKeyNotFound ──▶ ErrNotFound (normalised)
-        └── value           ──▶ return to caller
-```
+A write is acknowledged once the **leader** has it. Replication happens afterwards, so a read from a follower can return an older value, and a leader that loses its disk loses writes that no follower had received.
 
-### Write (`Put` / `Delete`)
+---
 
-```
-caller
-  │
-  ▼
-coordinator.Put(key, value)
-  │
-  ├── ownsKey? ──NO──▶ nodeClient.ForwardPut(key, value)  ──▶  owning leader
-  │
-  └── YES
-        │
-        ├── isLeader? ──NO──▶ ErrReadOnly
-        │
-        └── YES
-              │
-              ▼
-            storageEngine.Put(key, value)
-              │
-              └── success ──▶ TODO: replicate to followers (see below)
-```
+## Replication
+
+Every write gets the storage engine's next sequence number. The leader keeps a queue per follower and sends entries in order, retrying until the follower has them. The queue holds at most 10,000 entries or 64 MiB; past that the oldest are dropped and the follower has to recover.
+
+A follower applies an entry only if it directly follows its last one. It ignores entries it already has and starts a recovery if any are missing.
+
+A **term** names one history of a shard's log. Sequence numbers are only comparable within a term, so a leader that lost data starts a new one if a follower may still have writes it lost. Followers on another term take a full copy.
+
+---
+
+## Recovery
+
+`Coordinator.Start` checks every shard at startup, and followers compare themselves with their leader every 5 seconds.
+
+- **Follower** behind, empty, damaged or on another term: copies from the leader. It gets only the missing entries if the leader still has them, otherwise the whole shard. An empty leader never overwrites a follower that has data.
+- **Leader** empty or damaged: copies from its most up-to-date follower. It refuses requests with `ErrRecovering` until all followers have answered, or at least one after 10 seconds. Serving earlier could lose the data the followers still have.
+
+A full copy is installed in one step, so a crash in the middle leaves the old data in place.
 
 ---
 
 ## Errors
 
-| Sentinel | Meaning | Returned by |
-|---|---|---|
-| `ErrNotFound` | Key does not exist in the store | `Get`, `Delete` |
-| `ErrReadOnly` | This node is a follower; writes are rejected | `Put`, `Delete` |
+`interface/http` and `interface/grpc` map these to status codes with `errors.Is`.
 
-Callers in `interface/http` and `interface/grpc` use `errors.Is(err, coordinator.ErrXxx)` to map these to appropriate HTTP status codes or gRPC status codes.
+| Sentinel | Meaning |
+|---|---|
+| `ErrNotFound` | The key does not exist |
+| `ErrTooLarge` | Key and value together exceed 16 MiB |
+| `ErrUnavailable` | The node responsible for the key cannot be reached |
+| `ErrRecovering` | The shard is being recovered |
+| `ErrReadOnly` | This node follows the shard and knows no leader to pass the write to |
+| `ErrUnknownShard` | A peer asked for a shard this node does not hold |
+| `ErrNotLeader`, `ErrWrongShard`, `ErrOutOfSync` | Reasons to refuse a replicated entry |
 
 ---
 
@@ -135,16 +111,7 @@ Tests use `mockNodeClient` (in `coordinator_test.go`) in place of real gRPC peer
 
 ---
 
-## TODO
+## Not implemented
 
-- **Replication (`ReplicateEntry`)**: After a leader applies a write, it should fan out the change to all followers as a fire-and-forget background gRPC call using `NodeClient.ReplicateEntry`. Followers need a dedicated apply path that writes directly to the storage engine, bypassing the `isLeader` guard.
-
-- **Quorum writes**: Instead of fire-and-forget, require acknowledgement from N/2+1 followers before returning success to the client (stronger consistency guarantee).
-
-- **Sequence numbers**: Assign a monotonically increasing `seqNum` to each write. Followers can use this to detect and reject out-of-order or duplicate entries.
-
-- **Leader election / Raft**: The current leader/follower assignment is static (from config). A dynamic consensus protocol (e.g. Raft) would handle leader failure and re-election automatically.
-
-- **Heartbeat**: Leaders should periodically send heartbeat pings to followers (via the existing `Heartbeat` RPC) to confirm liveness and allow followers to detect a failed leader.
-
-- **Multi-shard routing**: The current `nodeClient` is a single peer. A proper router would map arbitrary keys to the correct shard leader across all shards.
+- **Leader election:** leaders are fixed in the config, so a shard accepts no writes while its leader is down.
+- **Quorum writes:** waiting for followers before acknowledging a write.

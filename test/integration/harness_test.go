@@ -244,6 +244,7 @@ func renderConfig(tp topoSpec, idx int, ps []ports, o nodeOpts) string {
 ==================================================================================== */
 
 type node struct {
+	env      []string // extra environment variables, "KEY=value"
 	idx      int
 	id       string
 	dir      string
@@ -282,6 +283,7 @@ func (n *node) start() error {
 
 	cmd := exec.Command(binPath)
 	cmd.Dir = n.dir
+	cmd.Env = append(os.Environ(), n.env...)
 	cmd.Stdout = lf
 	cmd.Stderr = lf
 	if err := cmd.Start(); err != nil {
