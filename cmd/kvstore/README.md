@@ -1,6 +1,8 @@
 # `cmd/kvstore`
 
-The server entry point. `main.go` reads `config.yaml` from the working directory, opens the storage engine, connects to peer nodes, runs startup recovery, and starts the HTTP and gRPC servers.
+The server entry point. `main.go` reads the config file, opens one storage engine per shard this node holds, connects to peer nodes, starts the gRPC server, waits up to 12 seconds for shards to recover, and starts the HTTP server. On SIGTERM or SIGINT it finishes running requests, closes the engines and exits with status 0.
+
+`CONFIG_PATH`, `NODE_ID` and `DATA_DIR` override the config file's path, `node_id` and `data_dir`.
 
 `topology.go` holds the logic that can be tested without a network:
 - `loadConfig`: parses and validates `config.yaml`.
