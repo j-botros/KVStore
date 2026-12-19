@@ -16,7 +16,6 @@ import (
 
 	ggrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -88,15 +87,13 @@ func (f *fakeNode) Replay(context.Context, coordinator.Position, func(coordinato
 func serve(t *testing.T, nodeID string, coord *coordinator.Coordinator) (*NodeClientAdapter, KVStoreClient) {
 	t.Helper()
 	lis := bufconn.Listen(1 << 20)
-	s := ggrpc.NewServer()
+	s := ggrpc.NewServer(ServerOptions()...)
 	RegisterKVStoreServer(s, NewGRPCServer(nodeID, coord))
 	go s.Serve(lis)
 	t.Cleanup(s.Stop)
 
 	conn, err := ggrpc.NewClient("passthrough:///bufnet",
-		ggrpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-		ggrpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+		append(DialOptions(), ggrpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,4 +607,39 @@ func (n *tapNode) Replay(ctx context.Context, from coordinator.Position, onChunk
 		n.onChunk(c)
 		return onChunk(c)
 	})
+}
+
+// The largest accepted entry must pass through every RPC that carries one.
+func TestGRPC_LargestEntry(t *testing.T) {
+	a, _, c, _ := newNode(t, nodeOpts{isLeader: true})
+	ctx := ctxT(t)
+	value := bytes.Repeat([]byte("v"), coordinator.MaxEntryBytes-1)
+	if err := c.Put(ctx, "a", []byte("small")); err != nil { // shares a replay batch
+		t.Fatal(err)
+	}
+	if err := a.ForwardPut(ctx, "k", value); err != nil {
+		t.Fatalf("ForwardPut: %v", err)
+	}
+	if v, ok, err := a.ForwardGet(ctx, "k"); err != nil || !ok || len(v) != len(value) {
+		t.Errorf("ForwardGet = %d bytes, %v, %v", len(v), ok, err)
+	}
+	got := 0
+	err := a.Replay(ctx, coordinator.Position{}, func(c coordinator.ReplayChunk) error { got += len(c.Entries); return nil })
+	if err != nil || got != 2 {
+		t.Errorf("Replay = %d entries, %v; want 2", got, err)
+	}
+
+	e, err := storageengine.OpenStorageEngine(t.TempDir(), 64<<20, 64<<20, 4096, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+	follower, _ := serve(t, "f", newSingleShard(e, coordinator.NewShardRouter(nil), nil, "", "", false, nil))
+	if err := follower.ReplicateEntry(ctx, coordinator.LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: value}); err != nil {
+		t.Errorf("ReplicateEntry: %v", err)
+	}
+
+	if err := c.Put(ctx, "kk", value); !errors.Is(err, coordinator.ErrTooLarge) {
+		t.Errorf("Put one byte over the limit: err = %v, want ErrTooLarge", err)
+	}
 }

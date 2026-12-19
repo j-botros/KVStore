@@ -36,7 +36,7 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 		return fmt.Errorf("failed to listen on gRPC port %d: %w", grpcPort, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcInterface.ServerOptions()...)
 	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
 
 	go func() {

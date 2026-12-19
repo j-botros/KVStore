@@ -16,6 +16,11 @@ type LogEntry struct {
 	Value     []byte // empty for DELETE
 }
 
+// MaxEntryBytes is the largest key and value, together, that a node accepts. It
+// must fit in one message between nodes: an entry that cannot be sent would block
+// replication of everything after it.
+const MaxEntryBytes = 16 << 20
+
 // toEngine converts an entry received from a peer for the storage engine.
 func (e LogEntry) toEngine() (storageengine.Entry, error) {
 	switch e.Operation {

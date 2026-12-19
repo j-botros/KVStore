@@ -589,3 +589,15 @@ func TestMetrics_KeysTotal_DeleteMissingUnchanged(t *testing.T) {
 		t.Fatalf("BUG B-7 (deleting a missing key decrements KeysTotal): kv_keys_total delta = %v, want 0", d)
 	}
 }
+
+func TestHTTP_Put_TooLarge(t *testing.T) {
+	h := newServer(t, srvOpts{isLeader: true})
+	for name, size := range map[string]int{"value over the entry limit": coordinator.MaxEntryBytes, "body over the body limit": maxBodyBytes} {
+		body := `{"key":"k","value":"` + strings.Repeat("v", size) + `"}`
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/kv", strings.NewReader(body)))
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: status %d, want 413", name, w.Code)
+		}
+	}
+}

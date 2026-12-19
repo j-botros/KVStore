@@ -32,11 +32,27 @@ var _ coordinator.NodeClient = (*NodeClientAdapter)(nil)
 // NewNodeClientAdapter connects node selfID to the node at addr and returns an
 // adapter ready for use.
 func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, DialOptions()...)
 	if err != nil {
 		return nil, err
 	}
 	return &NodeClientAdapter{client: NewKVStoreClient(conn), selfID: selfID}, nil
+}
+
+// maxMessageBytes fits the largest entry on top of an almost full replay batch.
+const maxMessageBytes = coordinator.MaxEntryBytes + 4<<20
+
+// DialOptions returns the options for connections between nodes.
+func DialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes)),
+	}
+}
+
+// ServerOptions returns the matching options for a node's gRPC server.
+func ServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{grpc.MaxRecvMsgSize(maxMessageBytes)}
 }
 
 // ForShard returns an adapter for one shard that shares this one's connection.

@@ -66,6 +66,10 @@ func (c *StoreController) handleGet(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxBodyBytes bounds a JSON request body. JSON may need up to 6 bytes to write one
+// ("\u0000"), so this admits every value up to coordinator.MaxEntryBytes.
+const maxBodyBytes = 6*coordinator.MaxEntryBytes + 1024
+
 type putRequest struct {
 	Key   string `json:"key"`
 	Value string `json:"value"`
@@ -82,8 +86,11 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	var body putRequest
-	err := json.NewDecoder(r.Body).Decode(&body)
-	if err != nil {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBodyBytes)).Decode(&body)
+	if tooBig := new(http.MaxBytesError); errors.As(err, &tooBig) {
+		http.Error(w, "request body is too large", http.StatusRequestEntityTooLarge)
+		return
+	} else if err != nil {
 		http.Error(w, "failed to read body", http.StatusBadRequest)
 		return
 	}
@@ -93,7 +100,10 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = c.coordinator.Put(ctx, body.Key, []byte(body.Value))
-	if err != nil {
+	if errors.Is(err, coordinator.ErrTooLarge) {
+		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+		return
+	} else if err != nil {
 		http.Error(w, "failed to put key-value", http.StatusInternalServerError)
 		return
 	}

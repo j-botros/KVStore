@@ -66,6 +66,9 @@ func (c *Coordinator) Get(ctx context.Context, key string) ([]byte, error) {
 
 // Put writes a key-value pair through the leader of the key's shard.
 func (c *Coordinator) Put(ctx context.Context, key string, value []byte) error {
+	if len(key)+len(value) > MaxEntryBytes {
+		return ErrTooLarge
+	}
 	if s := c.shardFor(key); s != nil {
 		return s.Put(ctx, key, value)
 	}
