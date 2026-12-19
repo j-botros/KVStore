@@ -1,0 +1,178 @@
+# A three-node KVStore cluster. Set the image below, then:
+#   kubectl apply -f deploy/kubernetes/kvstore.yaml
+#
+# The nodes, shards and leaders are fixed in the ConfigMap. Changing the number of
+# replicas alone does not add nodes to the cluster.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kvstore-config
+  labels: {app: kvstore}
+data:
+  config.yaml: |
+    server:
+      # node_id comes from NODE_ID, the name of the pod
+      http_port: 8080
+      grpc_port: 9090
+      data_dir: /data
+      timeouts:
+        get_timeout_s: 5
+        put_timeout_s: 10
+        delete_timeout_s: 10
+
+    storage:
+      memtable_size_mb: 64
+      sst_size_mb: 64
+      level0_max_size_mb: 256
+      level_size_multiplier: 10
+
+    cluster:
+      nodes:
+        - id: kvstore-0
+          grpc_addr: kvstore-0.kvstore-headless:9090
+        - id: kvstore-1
+          grpc_addr: kvstore-1.kvstore-headless:9090
+        - id: kvstore-2
+          grpc_addr: kvstore-2.kvstore-headless:9090
+
+      shards:
+        - id: shard-1
+          start_key: ""  # no lower bound — owns everything before "I"
+          end_key: "I"   # exclusive: "H", "Hello", "Hz" all belong here
+          leader: kvstore-0
+          followers:
+            - kvstore-1
+            - kvstore-2
+
+        - id: shard-2
+          start_key: "I"
+          end_key: "Q"   # exclusive: "P", "Python", "Pzzz" all belong here
+          leader: kvstore-1
+          followers:
+            - kvstore-0
+            - kvstore-2
+
+        - id: shard-3
+          start_key: "Q"
+          end_key: ""    # no upper bound — owns everything from "Q" onwards
+          leader: kvstore-2
+          followers:
+            - kvstore-0
+            - kvstore-1
+---
+# Gives each pod a stable DNS name, such as kvstore-0.kvstore-headless.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvstore-headless
+  labels: {app: kvstore}
+spec:
+  clusterIP: None
+  # Nodes recover from each other before they are ready, so they must find each
+  # other by then.
+  publishNotReadyAddresses: true
+  selector: {app: kvstore}
+  ports:
+    - {name: grpc, port: 9090}
+---
+# For clients. Every node serves every key.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvstore
+  labels: {app: kvstore}
+spec:
+  selector: {app: kvstore}
+  ports:
+    - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kvstore
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {app: kvstore}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvstore
+  labels: {app: kvstore}
+spec:
+  serviceName: kvstore-headless
+  replicas: 3
+  # Start all nodes together: one without its data waits for the others.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels: {app: kvstore}
+  template:
+    metadata:
+      labels: {app: kvstore}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: /metrics
+    spec:
+      # Two servers may each take 10 s to finish running requests.
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {app: kvstore}
+      containers:
+        - name: kvstore
+          image: kvstore:latest # replace with your registry's image and a fixed tag
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: NODE_ID
+              valueFrom:
+                fieldRef: {fieldPath: metadata.name}
+            - {name: CONFIG_PATH, value: /etc/kvstore/config.yaml}
+            - {name: DATA_DIR, value: /data}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: grpc, containerPort: 9090}
+          startupProbe: # clients are let in after recovery, or 12 s at most
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /etc/kvstore, readOnly: true}
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: config
+          configMap: {name: kvstore-config}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 10Gi}

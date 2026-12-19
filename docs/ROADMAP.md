@@ -49,7 +49,7 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 7.2 Graceful shutdown on SIGTERM
 - [x] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
 - [x] 7.4 Dockerfile
-- [ ] 7.5 Kubernetes manifests
+- [x] 7.5 Kubernetes manifests
 
 ## Not planned here
 - Automatic leader election (listed as future work in the design)

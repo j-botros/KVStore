@@ -679,3 +679,21 @@ func TestHTTP_BinaryValues(t *testing.T) {
 	}
 	wantStatus(t, do(t, h, "PUT", "/kv/big", strings.Repeat("v", coordinator.MaxEntryBytes+1)), 413, "PUT over the limit")
 }
+
+type readyStub struct {
+	StatsSource
+	ready bool
+}
+
+func (s readyStub) ReplicationStatus() []coordinator.ShardStatus {
+	return []coordinator.ShardStatus{{ShardID: "a", Ready: true}, {ShardID: "b", Ready: s.ready}}
+}
+
+func TestHealthEndpoints(t *testing.T) {
+	for ready, want := range map[bool]int{true: 200, false: 503} {
+		mux := http.NewServeMux()
+		(&MonitoringController{source: readyStub{ready: ready}}).RegisterRoutes(mux)
+		wantStatus(t, do(t, mux, "GET", "/healthz", ""), 200, "healthz")
+		wantStatus(t, do(t, mux, "GET", "/readyz", ""), want, "readyz")
+	}
+}
