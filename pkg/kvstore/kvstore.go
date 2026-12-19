@@ -76,7 +76,8 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 			"status":  "running",
 			"node_id": kvstore.nodeId,
 			"endpoints": map[string]string{
-				"GET /kv/{key}":    "retrieve value",
+				"GET /kv/{key}":    "retrieve value as JSON, or unchanged with Accept: application/octet-stream",
+				"PUT /kv/{key}":    "set key to the request body",
 				"POST /kv":         `set key/value (JSON body: {"key": ..., "value": ...})`,
 				"DELETE /kv/{key}": "delete key",
 				"GET /metrics":     "Prometheus metrics",

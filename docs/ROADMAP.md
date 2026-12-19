@@ -47,7 +47,7 @@ Bug numbers (B-n) match the tags in the test suites.
 ## 7. Deployment — `feature/7-deployment`
 - [x] 7.1 Node identity, data directory and config path from the environment
 - [x] 7.2 Graceful shutdown on SIGTERM
-- [ ] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
+- [x] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
 - [ ] 7.4 Dockerfile
 - [ ] 7.5 Kubernetes manifests
 
