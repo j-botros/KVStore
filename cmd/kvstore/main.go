@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"kvstore/pkg/kvstore"
@@ -23,15 +24,17 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	// Read the config file
-	configFile, err := os.ReadFile("config.yaml")
+	configPath := cmp.Or(os.Getenv("CONFIG_PATH"), "config.yaml")
+	configFile, err := os.ReadFile(configPath)
 	if err != nil {
-		fatal("Failed to read config.yaml", err)
+		fatal("Failed to read "+configPath, err)
 	}
 
 	config, err := loadConfig(configFile)
 	if err != nil {
 		fatal("Startup failed", err)
 	}
+	config = applyEnv(config, os.Getenv)
 	slog.SetDefault(slog.With("node", config.Server.NodeId))
 
 	coord, err := buildCoordinator(config)
