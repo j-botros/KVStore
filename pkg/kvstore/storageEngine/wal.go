@@ -8,11 +8,13 @@ import (
 	"io"
 	"log"
 	"os"
+	"path/filepath"
 )
 
 // wal represents a Write-Ahead Log used for durability and crash recovery.
 // It is used in the storage engine to persist every mutation sequentially before applying it to the in-memory memtable.
 type wal struct {
+	dir       string // engine data directory
 	logNumber uint64
 	lastSeq   uint64
 	crcTable  *crc32.Table
@@ -21,6 +23,7 @@ type wal struct {
 // newWal creates and initializes a Write-Ahead Log struct.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - logNumber (uint64): The identifier used for the WAL file name.
 //   - crcTable (*crc32.Table): The CRC table for calculating checksums.
 //
@@ -29,12 +32,23 @@ type wal struct {
 //
 // Errors:
 //   - None
-func newWal(logNumber uint64, crcTable *crc32.Table) *wal {
+func newWal(dir string, logNumber uint64, crcTable *crc32.Table) *wal {
 	return &wal{
+		dir:       dir,
 		logNumber: logNumber,
 		lastSeq:   0,
 		crcTable:  crcTable,
 	}
+}
+
+// walPath returns the location of the WAL file with the given log number.
+func walPath(dir string, logNumber uint64) string {
+	return filepath.Join(dir, "wal", fmt.Sprintf("%d.log", logNumber))
+}
+
+// path returns the location of this WAL on disk.
+func (wal *wal) path() string {
+	return walPath(wal.dir, wal.logNumber)
 }
 
 // writeLog appends a new entry to the WAL file on disk.
@@ -52,7 +66,7 @@ func newWal(logNumber uint64, crcTable *crc32.Table) *wal {
 //   - Throws errors if opening the file, seeking, writing bytes, or syncing to disk fails.
 //   - io.ErrShortWrite: Thrown if fewer bytes were written than expected.
 func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) error {
-	filename := fmt.Sprintf("data/wal/%d.log", wal.logNumber)
+	filename := wal.path()
 
 	walFile, err := os.OpenFile(
 		filename,
@@ -121,6 +135,7 @@ func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) e
 // replayWal reads a WAL file from disk and inserts its valid entries into a new memlog.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - logNumber (uint64): The identifier of the WAL file to replay.
 //   - maxSeqFromSsts (uint64): The highest sequence number already persisted in SSTables.
 //   - crcTable (*crc32.Table): The CRC table to verify checksums.
@@ -131,8 +146,8 @@ func (wal *wal) writeLog(key string, value []byte, tombstone bool, seq uint64) e
 //
 // Errors:
 //   - Throws errors if opening or stating the file fails, or if an unrecoverable read error occurs.
-func replayWal(logNumber uint64, maxSeqFromSsts uint64, crcTable *crc32.Table) (*memlog, error) {
-	fpath := fmt.Sprintf("data/wal/%d.log", logNumber)
+func replayWal(dir string, logNumber uint64, maxSeqFromSsts uint64, crcTable *crc32.Table) (*memlog, error) {
+	fpath := walPath(dir, logNumber)
 
 	// --- Open WAL file ---
 	walFile, err := os.Open(fpath)
@@ -147,7 +162,7 @@ func replayWal(logNumber uint64, maxSeqFromSsts uint64, crcTable *crc32.Table) (
 	}
 
 	// --- Replay entries into a fresh memlog ---
-	ml := newMemlog(logNumber, crcTable)
+	ml := newMemlog(dir, logNumber, crcTable)
 
 	// readEntry expects an *io.SectionReader; wrap the whole file in one.
 	r := io.NewSectionReader(walFile, 0, fi.Size())

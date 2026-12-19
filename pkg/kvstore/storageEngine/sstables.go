@@ -84,6 +84,7 @@ func (l *level) sortByStartKey() {
 // sstables represents the manager for all Sorted String Tables (SSTables) in the LSM tree.
 // It is used in the storage engine to handle reads from disk, flushes from the memtable, and background compactions.
 type sstables struct {
+	dir          string // engine data directory
 	levels       []*level
 	l0Capacity   uint64
 	growthFactor int
@@ -94,6 +95,7 @@ type sstables struct {
 // newSstables creates and initializes a new sstables manager.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - l0Capacity (uint64): The capacity of Level 0 in bytes.
 //   - growthFactor (int): The growth factor for capacities of subsequent levels.
 //   - crcTable (*crc32.Table): The CRC table used for checksum calculations.
@@ -103,8 +105,9 @@ type sstables struct {
 //
 // Errors:
 //   - None
-func newSstables(l0Capacity uint64, growthFactor int, crcTable *crc32.Table) *sstables {
+func newSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc32.Table) *sstables {
 	sstables := &sstables{
+		dir:          dir,
 		levels:       make([]*level, 1),
 		l0Capacity:   l0Capacity,
 		growthFactor: growthFactor,
@@ -217,7 +220,7 @@ func (sstables *sstables) get(key string) (value []byte, err error) {
 //   - Throws errors if file creation, writing, or synchronization fails during newSstFromMemtable.
 func (sstables *sstables) flush(filenum uint64, memtable *memtable) error {
 	// I/O phase: no lock held — allows concurrent reads and other flushes.
-	newSst, err := newSstFromMemtable(filenum, memtable, sstables.crcTable)
+	newSst, err := newSstFromMemtable(sstables.dir, filenum, memtable, sstables.crcTable)
 	if err != nil {
 		return err
 	}
@@ -239,6 +242,7 @@ func (sstables *sstables) flush(filenum uint64, memtable *memtable) error {
 // It is used in the storage engine to represent on-disk immutable key-value data, including its bloom filter and index.
 type sst struct {
 	// SST file data
+	dir       string // engine data directory
 	filenum   uint64
 	level     int
 	lastSeq   uint64
@@ -269,9 +273,20 @@ const (
 	TARGET_BLOCK_SIZE = 4 * 1024 // 4 KB
 )
 
+// sstLevelDir returns the directory holding the SSTables of one level.
+func sstLevelDir(dir string, level int) string {
+	return filepath.Join(dir, "sstables", fmt.Sprintf("level-%d", level))
+}
+
+// path returns the location of the SSTable file on disk.
+func (sst *sst) path() string {
+	return filepath.Join(sstLevelDir(sst.dir, sst.level), fmt.Sprintf("%d.sst", sst.filenum))
+}
+
 // newSst creates an empty SSTable struct in memory.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - filenum (uint64): The file number for this SSTable.
 //   - lvl (int): The level this SSTable belongs to.
 //   - crcTable (*crc32.Table): The CRC table for checksums.
@@ -282,8 +297,9 @@ const (
 //
 // Errors:
 //   - None
-func newSst(filenum uint64, lvl int, crcTable *crc32.Table, capacity uint64) *sst {
+func newSst(dir string, filenum uint64, lvl int, crcTable *crc32.Table, capacity uint64) *sst {
 	sst := &sst{
+		dir:      dir,
 		filenum:  filenum,
 		level:    lvl,
 		crcTable: crcTable,
@@ -296,6 +312,7 @@ func newSst(filenum uint64, lvl int, crcTable *crc32.Table, capacity uint64) *ss
 // newSstFromMemtable writes the contents of a memtable to a new SSTable file on disk.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - filenum (uint64): The file number to assign to the new SSTable.
 //   - memtable (*memtable): The memtable containing the data to persist.
 //   - crcTable (*crc32.Table): The CRC table to use for checksums.
@@ -306,8 +323,9 @@ func newSst(filenum uint64, lvl int, crcTable *crc32.Table, capacity uint64) *ss
 //
 // Errors:
 //   - Throws errors if creating directories, opening the file, writing data, or syncing to disk fails.
-func newSstFromMemtable(filenum uint64, memtable *memtable, crcTable *crc32.Table) (*sst, error) {
+func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable *crc32.Table) (*sst, error) {
 	sst := &sst{
+		dir:      dir,
 		filenum:  filenum,
 		level:    0,
 		crcTable: crcTable,
@@ -318,10 +336,9 @@ func newSstFromMemtable(filenum uint64, memtable *memtable, crcTable *crc32.Tabl
 	sst.bloomFilter = bf
 
 	// Create file
-	filename := fmt.Sprintf("data/sstables/level-%d/%d.sst", sst.level, sst.filenum)
+	filename := sst.path()
 
-	dir := filepath.Dir(filename)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
 		return nil, err
 	}
 
@@ -487,7 +504,7 @@ func (sst *sst) search(key string) (e *entry, err error) {
 	}
 
 	// Read from file
-	filename := fmt.Sprintf("data/sstables/level-%d/%d.sst", sst.level, sst.filenum)
+	filename := sst.path()
 
 	sstFile, err := os.Open(filename)
 	if err != nil {
@@ -549,7 +566,7 @@ type compactionWriter struct {
 // Errors:
 //   - Throws errors if directory creation or file opening fails.
 func newCompactionWriter(s *sst) (*compactionWriter, error) {
-	filename := fmt.Sprintf("data/sstables/level-%d/%d.sst", s.level, s.filenum)
+	filename := s.path()
 	if err := os.MkdirAll(filepath.Dir(filename), 0755); err != nil {
 		return nil, err
 	}
@@ -762,7 +779,7 @@ func newCompactionSrc(srcSst *sst, overlapping []*sst, crcTable *crc32.Table) (*
 	}
 
 	// Open Stream A
-	srcFilename := fmt.Sprintf("data/sstables/level-%d/%d.sst", srcSst.level, srcSst.filenum)
+	srcFilename := srcSst.path()
 	f, err := os.Open(srcFilename)
 	if err != nil {
 		srcSst.mu.RUnlock()
@@ -820,7 +837,7 @@ func (src *compactionSrc) openOverlap(i int) error {
 	}
 
 	s := src.overlapping[i]
-	filename := fmt.Sprintf("data/sstables/level-%d/%d.sst", s.level, s.filenum)
+	filename := s.path()
 	f, err := os.Open(filename)
 	if err != nil {
 		return err
@@ -1249,6 +1266,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 	}
 
 	return &sst{
+		dir:         filepath.Dir(filepath.Dir(filepath.Dir(fpath))),
 		filenum:     filenum,
 		level:       lvl,
 		lastSeq:     lastSeq,
@@ -1266,6 +1284,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 // full in-memory sstables state from every SST file found on disk.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - l0Capacity (uint64): Capacity in bytes for Level 0.
 //   - growthFactor (int): Multiplier for capacity of subsequent levels.
 //   - crcTable (*crc32.Table): The CRC table for checksums.
@@ -1278,11 +1297,11 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 //
 // Errors:
 //   - Throws errors if reading directories fails or if parsing any individual SSTable file fails.
-func rebuildSstables(l0Capacity uint64, growthFactor int, crcTable *crc32.Table) (ssts *sstables, maxSeq uint64, maxFilenum uint64, err error) {
-	ssts = newSstables(l0Capacity, growthFactor, crcTable)
+func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc32.Table) (ssts *sstables, maxSeq uint64, maxFilenum uint64, err error) {
+	ssts = newSstables(dir, l0Capacity, growthFactor, crcTable)
 
 	// Determine max level by scanning data/sstables/
-	entries, err := os.ReadDir("data/sstables")
+	entries, err := os.ReadDir(filepath.Join(dir, "sstables"))
 	maxLvl := -1
 	if err == nil {
 		for _, de := range entries {
@@ -1295,18 +1314,18 @@ func rebuildSstables(l0Capacity uint64, growthFactor int, crcTable *crc32.Table)
 			}
 		}
 	} else if !os.IsNotExist(err) {
-		return nil, 0, 0, fmt.Errorf("rebuildSstables: reading data/sstables: %w", err)
+		return nil, 0, 0, fmt.Errorf("rebuildSstables: reading sstables: %w", err)
 	}
 
 	// Iterate from 0 to maxLvl
 	for lvl := 0; lvl <= maxLvl; lvl++ {
-		dir := fmt.Sprintf("data/sstables/level-%d", lvl)
+		lvlDir := sstLevelDir(dir, lvl)
 
-		lvlEntries, err := os.ReadDir(dir)
+		lvlEntries, err := os.ReadDir(lvlDir)
 		if os.IsNotExist(err) { // Skip missing directories
 			continue
 		} else if err != nil {
-			return nil, 0, 0, fmt.Errorf("rebuildSstables: reading %s: %w", dir, err)
+			return nil, 0, 0, fmt.Errorf("rebuildSstables: reading %s: %w", lvlDir, err)
 		}
 
 		// Ensure the levels slice is large enough for this level.
@@ -1323,7 +1342,7 @@ func rebuildSstables(l0Capacity uint64, growthFactor int, crcTable *crc32.Table)
 				continue
 			}
 
-			fpath := filepath.Join(dir, de.Name())
+			fpath := filepath.Join(lvlDir, de.Name())
 			s, err := replaySst(fpath, crcTable)
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)

@@ -28,6 +28,7 @@ func main() {
 	}
 
 	engine, err := storageengine.OpenStorageEngine(
+		"data",
 		config.Storage.MemtableSizeMb*1024*1024,
 		config.Storage.SstSizeMb*1024*1024,
 		config.Storage.L0SizeMb*1024*1024,

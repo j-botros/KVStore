@@ -17,6 +17,7 @@ import (
 // StorageEngine represents the main database engine handling all key-value operations.
 // It is the primary structure used to coordinate writes to the WAL and memtable, reads from memtables and SSTables, and background compactions.
 type StorageEngine struct {
+	dir         string // holds this engine's wal/ and sstables/
 	memCapacity uint64
 	sstCapacity uint64 // fixed max data bytes per output SST
 	crcTable    *crc32.Table
@@ -39,6 +40,7 @@ type StorageEngine struct {
 // newStorageEngine creates a fresh storage engine with empty data directories.
 //
 // Parameters:
+//   - dir (string): The directory holding this engine's files.
 //   - memCapacity (uint64): Maximum size of the memtable before flushing.
 //   - sstCapacity (uint64): Maximum size of each SSTable.
 //   - l0Capacity (uint64): Maximum capacity of Level 0 SSTables.
@@ -49,18 +51,19 @@ type StorageEngine struct {
 //
 // Errors:
 //   - None
-func newStorageEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) *StorageEngine {
+func newStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) *StorageEngine {
 	// Ensure data directories exist for a completely fresh start
-	os.MkdirAll("data/wal", 0755)
-	os.MkdirAll("data/sstables", 0755)
+	os.MkdirAll(filepath.Join(dir, "wal"), 0755)
+	os.MkdirAll(filepath.Join(dir, "sstables"), 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
 
 	nextFileNumber := uint64(0)
-	ml := newMemlog(nextFileNumber, crcTable)
+	ml := newMemlog(dir, nextFileNumber, crcTable)
 	nextFileNumber++
 
 	return &StorageEngine{
+		dir:         dir,
 		memCapacity: memCapacity,
 		sstCapacity: sstCapacity,
 		crcTable:    crcTable,
@@ -70,18 +73,19 @@ func newStorageEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64,
 
 		active:     ml,
 		immutables: make([]*memlog, 0),
-		sstables:   newSstables(l0Capacity, growthFactor, crcTable),
+		sstables:   newSstables(dir, l0Capacity, growthFactor, crcTable),
 
 		// mu and compacting are ready to use with their zero values (unlocked and false)
 	}
 }
 
-// OpenStorageEngine is the primary entry point for server startup. If a data/
+// OpenStorageEngine is the primary entry point for server startup. If the data
 // directory already exists on disk it calls rebuildEngine to recover prior
 // state; otherwise it calls newStorageEngine for a clean start. The caller
 // should always use this instead of newStorageEngine directly.
 //
 // Parameters:
+//   - dir (string): The directory holding this engine's files.
 //   - memCapacity (uint64): Maximum size of the memtable.
 //   - sstCapacity (uint64): Maximum size of each SSTable.
 //   - l0Capacity (uint64): Maximum capacity of Level 0.
@@ -93,24 +97,25 @@ func newStorageEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64,
 //
 // Errors:
 //   - Throws errors if stating the data directory fails or if rebuilding the engine encounters an error.
-func OpenStorageEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
-	_, err := os.Stat("data")
+func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
+	_, err := os.Stat(dir)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("OpenStorageEngine: stat data dir: %w", err)
 	}
 
 	if os.IsNotExist(err) {
 		// First run — no prior state.
-		return newStorageEngine(memCapacity, sstCapacity, l0Capacity, growthFactor), nil
+		return newStorageEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor), nil
 	}
 
 	// Existing data directory found — attempt recovery.
-	return rebuildEngine(memCapacity, sstCapacity, l0Capacity, growthFactor)
+	return rebuildEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor)
 }
 
 // rebuildEngine recovers the state of the storage engine from existing SSTables and WAL files.
 //
 // Parameters:
+//   - dir (string): The directory holding this engine's files.
 //   - memCapacity (uint64): Maximum size of the memtable.
 //   - sstCapacity (uint64): Maximum size of each SSTable.
 //   - l0Capacity (uint64): Maximum capacity of Level 0.
@@ -122,17 +127,17 @@ func OpenStorageEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64
 //
 // Errors:
 //   - Throws errors if reading the WAL directory fails, rebuilding SSTables fails, or replaying WALs fails.
-func rebuildEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
+func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
 
 	// Step 1: Recover SSTable state.
-	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(l0Capacity, growthFactor, crcTable)
+	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(dir, l0Capacity, growthFactor, crcTable)
 	if err != nil {
 		return nil, fmt.Errorf("rebuildEngine: rebuildSstables: %w", err)
 	}
 
 	// Step 2: Scan WAL directory for *.log files.
-	walDir := "data/wal"
+	walDir := filepath.Join(dir, "wal")
 	des, err := os.ReadDir(walDir)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("rebuildEngine: reading %s: %w", walDir, err)
@@ -156,7 +161,7 @@ func rebuildEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, gr
 	// Step 3: Replay each WAL file.
 	var memlogs []*memlog
 	for _, logNum := range logNums {
-		ml, err := replayWal(logNum, maxSstSeq, crcTable)
+		ml, err := replayWal(dir, logNum, maxSstSeq, crcTable)
 		if err != nil {
 			return nil, fmt.Errorf("rebuildEngine: replayWal(%d): %w", logNum, err)
 		}
@@ -175,7 +180,7 @@ func rebuildEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, gr
 	if len(memlogs) == 0 {
 		// No WALs on disk; start a brand-new active memlog.
 		newLogNum := maxSstFilenum + 1
-		active = newMemlog(newLogNum, crcTable)
+		active = newMemlog(dir, newLogNum, crcTable)
 		maxWalLogNum = newLogNum
 	} else {
 		// All but the last WAL are immutable; the last (newest) is active.
@@ -201,6 +206,7 @@ func rebuildEngine(memCapacity uint64, sstCapacity uint64, l0Capacity uint64, gr
 	}
 
 	return &StorageEngine{
+		dir:         dir,
 		memCapacity: memCapacity,
 		sstCapacity: sstCapacity,
 		crcTable:    crcTable,
@@ -226,6 +232,7 @@ type memlog struct {
 // newMemlog creates a pair containing a new memtable and its associated WAL.
 //
 // Parameters:
+//   - dir (string): The engine data directory.
 //   - logNumber (uint64): The log number assigned to the WAL file.
 //   - crcTable (*crc32.Table): The CRC table used for WAL checksums.
 //
@@ -234,10 +241,10 @@ type memlog struct {
 //
 // Errors:
 //   - None
-func newMemlog(logNumber uint64, crcTable *crc32.Table) *memlog {
+func newMemlog(dir string, logNumber uint64, crcTable *crc32.Table) *memlog {
 	return &memlog{
 		memtable: newMemtable(),
-		wal:      newWal(logNumber, crcTable),
+		wal:      newWal(dir, logNumber, crcTable),
 	}
 }
 
@@ -415,8 +422,7 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 	}
 
 	openSstIter := func(s *sst) (*sstIter, error) {
-		filename := fmt.Sprintf("data/sstables/level-%d/%d.sst", s.level, s.filenum)
-		f, err := os.Open(filename)
+		f, err := os.Open(s.path())
 		if err != nil {
 			return nil, err
 		}
@@ -610,7 +616,7 @@ func (e *StorageEngine) flush() error {
 
 	fileNum := e.nextFileNumber
 	e.nextFileNumber++
-	e.active = newMemlog(e.nextFileNumber, e.crcTable)
+	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
 	e.nextFileNumber++
 	e.mu.Unlock()
 
@@ -633,8 +639,7 @@ func (e *StorageEngine) flush() error {
 	e.mu.Unlock()
 
 	// Step 4: Delete the WAL file (no lock needed; file is private to this flush)
-	walFile := fmt.Sprintf("data/wal/%d.log", ml.wal.logNumber)
-	_ = os.Remove(walFile)
+	_ = os.Remove(ml.wal.path())
 
 	// Step 5: Check if L0 is over capacity and trigger background compaction
 	e.sstables.mu.RLock()
@@ -713,7 +718,7 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 		e.nextFileNumber++
 		e.mu.Unlock()
 
-		out := newSst(fileNum, lvlIdx+1, e.crcTable, e.sstCapacity)
+		out := newSst(e.dir, fileNum, lvlIdx+1, e.crcTable, e.sstCapacity)
 
 		err := out.compact(src, isLastLevel)
 		if err == ErrCompactionDone {
@@ -768,7 +773,7 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 	allOld := append([]*sst{srcSst}, overlapping...)
 	for _, s := range allOld {
 		s.mu.Lock()
-		os.Remove(fmt.Sprintf("data/sstables/level-%d/%d.sst", s.level, s.filenum))
+		os.Remove(s.path())
 		s.mu.Unlock()
 	}
 
@@ -802,11 +807,11 @@ func (e *StorageEngine) Stats() StorageEngineStats {
 	}
 	e.mu.RUnlock()
 
-	// WAL size: sum sizes of all *.log files in data/wal/
-	walSize := dirSizeBytes("data/wal")
+	// WAL size: sum sizes of all *.log files in wal/
+	walSize := dirSizeBytes(filepath.Join(e.dir, "wal"))
 
 	// SSTable disk usage: sum sizes of all *.sst files
-	sstSize := dirSizeBytes("data/sstables")
+	sstSize := dirSizeBytes(filepath.Join(e.dir, "sstables"))
 
 	return StorageEngineStats{
 		MemtableSizeBytes:     memSize,
@@ -836,4 +841,3 @@ func dirSizeBytes(root string) uint64 {
 	}
 	return size
 }
-

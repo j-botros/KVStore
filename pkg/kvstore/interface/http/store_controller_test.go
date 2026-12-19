@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 	if err := os.Chdir(metricsDir); err != nil {
 		log.Fatal(err)
 	}
-	metricsEngine, err = storageengine.OpenStorageEngine(64<<20, 64<<20, 4096, 10)
+	metricsEngine, err = storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -130,7 +130,7 @@ type srvOpts struct {
 func newServer(t *testing.T, o srvOpts) http.Handler {
 	t.Helper()
 	chdir(t, t.TempDir())
-	engine, err := storageengine.OpenStorageEngine(64<<20, 64<<20, 4096, 10)
+	engine, err := storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

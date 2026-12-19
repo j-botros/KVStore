@@ -38,7 +38,7 @@ func chdirTemp(t *testing.T) string {
 // openEngineHere opens a storage engine in the current working directory.
 func openEngineHere(t *testing.T) *storageengine.StorageEngine {
 	t.Helper()
-	engine, err := storageengine.OpenStorageEngine(64*1024*1024, 64*1024*1024, 4096, 10)
+	engine, err := storageengine.OpenStorageEngine("data", 64*1024*1024, 64*1024*1024, 4096, 10)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}

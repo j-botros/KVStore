@@ -7,7 +7,7 @@ every branch starts from the one before it, so merge them in order.
 Bug numbers (B-n) match the tags in the test suites.
 
 ## 1. Per-shard storage engines — `feature/1-per-shard-engines`
-- [ ] 1.1 Storage engine takes its data directory as a parameter
+- [x] 1.1 Storage engine takes its data directory as a parameter
 - [ ] 1.2 Coordinator holds a list of shards, each with its own engine, role, range and peers
 - [ ] 1.3 Topology resolves every shard a node belongs to, and the cluster config is validated (B-6)
 - [ ] 1.4 Replication RPCs carry a shard ID; `main` opens one engine per shard under `data_dir`

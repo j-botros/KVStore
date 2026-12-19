@@ -41,7 +41,7 @@ func chdirTemp(t *testing.T) {
 // enough that nothing is flushed during a test.
 func openEngine(t *testing.T) *storageengine.StorageEngine {
 	t.Helper()
-	e, err := storageengine.OpenStorageEngine(64<<20, 64<<20, 4096, 10)
+	e, err := storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
 	if err != nil {
 		t.Fatal(err)
 	}

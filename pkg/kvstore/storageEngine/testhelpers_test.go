@@ -123,6 +123,7 @@ func writeSyntheticSST(t *testing.T, level int, filenum uint64, entries []testEn
 	}
 
 	return &sst{
+		dir:         "data",
 		filenum:     filenum,
 		level:       level,
 		lastSeq:     entries[len(entries)-1].seq,
@@ -165,12 +166,12 @@ func newTestEngineWithCapacity(t *testing.T, sstCap uint64) *StorageEngine {
 	setupTestDir(t)
 
 	// Use newStorageEngine to ensure directories are created properly
-	engine := newStorageEngine(defaultSstCapacity, sstCap, 4096, 10)
-	
+	engine := newStorageEngine("data", defaultSstCapacity, sstCap, 4096, 10)
+
 	// Set custom properties required by tests
 	engine.memCapacity = defaultSstCapacity // large enough to never auto-flush in non-flush tests
 	engine.nextSeq = 1                      // Tests expect nextSeq to start at 1
-	
+
 	return engine
 }
 
@@ -181,10 +182,10 @@ func newTestEngineWithMemCapacity(t *testing.T, memCap uint64) *StorageEngine {
 	setupTestDir(t)
 
 	// Use newStorageEngine to ensure directories are created properly
-	engine := newStorageEngine(memCap, defaultSstCapacity, 4096, 10)
-	
+	engine := newStorageEngine("data", memCap, defaultSstCapacity, 4096, 10)
+
 	// Set custom properties required by tests
 	engine.nextSeq = 1 // Tests expect nextSeq to start at 1
-	
+
 	return engine
 }
