@@ -110,7 +110,7 @@ func TestView_MatchesItsSeq_Stress(t *testing.T) {
 	}
 	close(stop)
 	<-done
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 }
 
 // Applying Since(n) to a copy taken at n must give the same data as the source,

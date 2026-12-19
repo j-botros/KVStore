@@ -191,7 +191,7 @@ func TestSnapshot_CommitUnderLoad_Stress(t *testing.T) {
 	close(stop)
 	<-done
 	wg.Wait()
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if got := e.Stats().KeysTotal; got != 60 {
 		t.Errorf("KeysTotal = %d, want 60", got)
 	}

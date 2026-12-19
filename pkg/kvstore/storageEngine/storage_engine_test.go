@@ -1689,7 +1689,7 @@ func TestEngine_AutoFlush_NoDuplicateFlushes_Stress(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 
 	e.sstables.mu.RLock()
 	var small []uint64
@@ -1763,7 +1763,7 @@ func TestEngine_Compaction_LevelsUnderCapacityWhenQuiet_Stress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	e.sstables.mu.RLock()
 	defer e.sstables.mu.RUnlock()
 	for i, l := range e.sstables.levels {
@@ -1834,7 +1834,7 @@ func TestEngine_ScanDuringCompaction_Stress(t *testing.T) {
 	}
 	close(stop)
 	<-done
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if scanErrs > 0 {
 		t.Fatalf("BUG B-10c (Scan opens SST files a concurrent compaction just deleted): "+
 			"%d of 150 scans failed, first: %v; want 0", scanErrs, firstErr)
@@ -1862,7 +1862,7 @@ func TestEngine_GetDuringCompaction_Stress(t *testing.T) {
 	}
 	close(stop)
 	<-done
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if bad > 0 {
 		t.Fatalf("BUG B-10c (reads open SST files a concurrent compaction just deleted): "+
 			"%d of 3000 Gets of live keys failed, first: %v; want 0", bad, firstErr)

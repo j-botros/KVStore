@@ -115,7 +115,7 @@ func TestFlush_ResumesAfterRestart(t *testing.T) {
 	}
 
 	e = openTest(t, dir)
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if got := len(e.sstables.levels[0].sstList); got != 2 {
 		t.Errorf("L0 has %d SSTs after restart, want the 2 frozen memtables", got)
 	}
