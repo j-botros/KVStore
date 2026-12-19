@@ -20,37 +20,35 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 2.6 Corrupt SSTables are quarantined instead of blocking startup
 - [x] 2.7 Deleting a missing key is reported, and the key count is exact (B-7, B-15, B-I15, B-I16)
 
-## 3. Durable sequence numbers — `feature/3-sequence-numbers`
-- [ ] 3.1 Engine applies batches at given sequence numbers
-- [ ] 3.2 Shards take their sequence number from the engine (B-4)
+## 3. Replication log — `feature/3-replication-log`
+- [ ] 3.1 Engine applies batches of entries at given sequence numbers
+- [ ] 3.2 Engine replaces all its data with a snapshot, atomically (B-5)
+- [ ] 3.3 Leader sends through one ordered, retrying queue per follower (B-3)
+- [ ] 3.4 Shards take their sequence number from the engine, so it survives restarts (B-4)
+- [ ] 3.5 Followers drop duplicates, reject gaps, and check the sender and key range
 
-## 4. Ordered replication — `feature/4-ordered-replication`
-- [ ] 4.1 Leader sends through one ordered, retrying queue per follower (B-3)
-- [ ] 4.2 Followers drop duplicates, reject gaps, and check the sender and key range
+## 4. Replica recovery — `feature/4-replica-recovery`
+- [ ] 4.1 Snapshot reads do not block writes, and carry sequence numbers and tombstones
+- [ ] 4.2 Replay sends only missing entries when it can; terms detect diverged logs
+- [ ] 4.3 Nodes serve gRPC before recovering, and replicas catch up while running
 
-## 5. Replica recovery — `feature/5-replica-recovery`
-- [ ] 5.1 Snapshot reads do not block writes and carry sequence numbers and tombstones
-- [ ] 5.2 Snapshots install atomically and replace old data (B-5)
-- [ ] 5.3 Replay sends only missing entries when it can; terms detect diverged logs
-- [ ] 5.4 Nodes serve gRPC before recovering, and catch up while running
+## 5. Routing errors and failover — `feature/5-routing-failover`
+- [ ] 5.1 Errors map to 404, 503 and 504 (B-8, B-I14)
+- [ ] 5.2 Remote reads fail over to another replica
+- [ ] 5.3 Forwarded requests have a hop limit
+- [ ] 5.4 Connections to a restarted or frozen peer recover quickly
 
-## 6. Routing errors and failover — `feature/6-routing-failover`
-- [ ] 6.1 Errors map to 404, 503 and 504 (B-8, B-I14)
-- [ ] 6.2 Remote reads fail over to another replica
-- [ ] 6.3 Forwarded requests have a hop limit
-- [ ] 6.4 Connections to a restarted or frozen peer recover quickly
+## 6. Observability — `feature/6-observability`
+- [ ] 6.1 Replication lag, total disk usage and key-value size metrics
+- [ ] 6.2 Structured JSON logs for failures, recovery, flush and compaction
+- [ ] 6.3 Service info reports the node ID (B-I13)
 
-## 7. Observability — `feature/7-observability`
-- [ ] 7.1 Replication lag, total disk usage and key-value size metrics
-- [ ] 7.2 Structured JSON logs for failures, recovery, flush and compaction
-- [ ] 7.3 Service info reports the node ID (B-I13)
-
-## 8. Deployment — `feature/8-deployment`
-- [ ] 8.1 Node identity, data directory and config path from the environment
-- [ ] 8.2 Graceful shutdown on SIGTERM
-- [ ] 8.3 `PUT /kv/{key}` and raw reads store binary values unchanged
-- [ ] 8.4 Dockerfile
-- [ ] 8.5 Kubernetes manifests
+## 7. Deployment — `feature/7-deployment`
+- [ ] 7.1 Node identity, data directory and config path from the environment
+- [ ] 7.2 Graceful shutdown on SIGTERM
+- [ ] 7.3 `PUT /kv/{key}` and raw reads store binary values unchanged
+- [ ] 7.4 Dockerfile
+- [ ] 7.5 Kubernetes manifests
 
 ## Not planned here
 - Automatic leader election (listed as future work in the design)
