@@ -60,7 +60,7 @@ func main() {
 			if adapterErr != nil {
 				log.Fatalf("Failed to connect to follower %s at %s: %v", followerId, addr, adapterErr)
 			}
-			followers = append(followers, adapter)
+			followers = append(followers, adapter.ForShard(topo.shardID))
 		}
 	}
 
@@ -110,10 +110,18 @@ func main() {
 		if adapterErr != nil {
 			log.Fatalf("Failed to connect to shard leader %s at %s: %v", topo.leaderID, addr, adapterErr)
 		}
-		leaderClient = adapter
+		leaderClient = adapter.ForShard(topo.shardID)
 	}
 
-	coord := coordinator.NewCoordinator(engine, router, leaderClient, minKey, maxKey, isLeader, followers)
+	coord := coordinator.NewCoordinator(router, coordinator.NewShard(coordinator.ShardConfig{
+		ID:           topo.shardID,
+		MinKey:       minKey,
+		MaxKey:       maxKey,
+		IsLeader:     isLeader,
+		Engine:       engine,
+		LeaderClient: leaderClient,
+		Followers:    followers,
+	}))
 
 	// Check if this node needs to recover state from peers before serving traffic:
 	// - Follower recovery: recovers from the leader if empty or behind.

@@ -65,6 +65,17 @@ func (m *mockNodeClient) ReplaySnapshot(
 	return nil
 }
 
+// newSingleShard builds a coordinator for a node that holds exactly one shard.
+func newSingleShard(
+	engine *storageengine.StorageEngine, router *ShardRouter, leaderClient NodeClient,
+	minKey, maxKey string, isLeader bool, followers []NodeClient,
+) *Coordinator {
+	return NewCoordinator(router, NewShard(ShardConfig{
+		ID: "s1", MinKey: minKey, MaxKey: maxKey, IsLeader: isLeader,
+		Engine: engine, LeaderClient: leaderClient, Followers: followers,
+	}))
+}
+
 func setupTestCoordinator(t *testing.T, isLeader bool, leaderClient NodeClient) (*Coordinator, *storageengine.StorageEngine) {
 	return setupTestCoordinatorWithFollowers(t, isLeader, leaderClient, nil)
 }
@@ -87,7 +98,7 @@ func setupTestCoordinatorWithFollowers(t *testing.T, isLeader bool, leaderClient
 	}
 
 	router := NewShardRouter(nil)
-	coord := NewCoordinator(engine, router, leaderClient, "", "", isLeader, followers)
+	coord := newSingleShard(engine, router, leaderClient, "", "", isLeader, followers)
 	return coord, engine
 }
 
@@ -167,8 +178,8 @@ func TestRecoverIfNeeded_FollowerRecoversEmptyDisk(t *testing.T) {
 	}
 
 	// Verify sequence number was updated
-	if coord.GetSeqNum() != donorSeq {
-		t.Errorf("coord seqnum = %d, want %d", coord.GetSeqNum(), donorSeq)
+	if coord.shards[0].GetSeqNum() != donorSeq {
+		t.Errorf("coord seqnum = %d, want %d", coord.shards[0].GetSeqNum(), donorSeq)
 	}
 }
 
@@ -270,8 +281,8 @@ func TestRecoverIfNeeded_LeaderEmptyDisk_RecoversFromBestFollower(t *testing.T) 
 	}
 
 	// Verify leader's sequence number was synced
-	if coord.GetSeqNum() != donorSeq {
-		t.Errorf("leader seqnum = %d, want %d", coord.GetSeqNum(), donorSeq)
+	if coord.shards[0].GetSeqNum() != donorSeq {
+		t.Errorf("leader seqnum = %d, want %d", coord.shards[0].GetSeqNum(), donorSeq)
 	}
 }
 

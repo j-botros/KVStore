@@ -23,6 +23,15 @@ func NewGRPCServer(nodeId string, coordinator *coordinator.Coordinator) *GRPCSer
 	}
 }
 
+// shard returns the local shard named in the request metadata.
+func (s *GRPCServer) shard(ctx context.Context) (*coordinator.Shard, error) {
+	shard, err := s.coordinator.Shard(incoming(ctx, shardIDKey))
+	if err != nil {
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return shard, nil
+}
+
 // Request Forwarding
 
 func (s *GRPCServer) ForwardGet(ctx context.Context, req *ForwardGetRequest) (*ForwardGetResponse, error) {
@@ -57,9 +66,9 @@ func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteReques
 
 // Fault Tolerance
 
-// Replay streams the full dataset of this node's shard to a recovering peer.
+// Replay streams the full dataset of one shard to a recovering peer.
 //
-// It calls coordinator.Scan, which holds a read lock on the storage engine for the
+// It calls Shard.Scan, which holds a read lock on the storage engine for the
 // entire duration. Entries are batched into chunks of up to 500 entries each to
 // bound per-chunk memory usage. The final chunk carries SenderSeqNum and
 // IsLast=true so the receiver knows it received a complete snapshot and can
@@ -68,10 +77,15 @@ func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteReques
 // If the stream breaks mid-scan, yield returns the send error, which propagates
 // back through Scan and out of Replay immediately (no further disk I/O occurs).
 func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) error {
+	shard, err := s.shard(stream.Context())
+	if err != nil {
+		return err
+	}
+
 	const batchSize = 500
 	batch := make([]*LogEntry, 0, batchSize)
 
-	err := s.coordinator.Scan(func(key string, value []byte) error {
+	err = shard.Scan(func(key string, value []byte) error {
 		batch = append(batch, &LogEntry{Key: key, Value: value})
 		if len(batch) >= batchSize {
 			if err := stream.Send(&ReplayChunk{Entries: batch}); err != nil {
@@ -89,7 +103,7 @@ func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) err
 	// and the IsLast marker so the receiver knows the snapshot is complete.
 	return stream.Send(&ReplayChunk{
 		Entries:      batch,
-		SenderSeqNum: s.coordinator.GetSeqNum(),
+		SenderSeqNum: shard.GetSeqNum(),
 		IsLast:       true,
 	})
 }
@@ -100,7 +114,12 @@ func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequ
 		return &ReplicateEntryResponse{Success: false, ErrorDetail: "nil entry"}, nil
 	}
 
-	err := s.coordinator.ReplicateEntry(coordinator.LogEntry{
+	shard, err := s.shard(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	err = shard.ReplicateEntry(coordinator.LogEntry{
 		SeqNum:    entry.SeqNum,
 		Operation: entry.Operation,
 		Key:       entry.Key,
@@ -116,8 +135,12 @@ func (s *GRPCServer) GetSeqNum(
 	ctx context.Context,
 	req *GetSeqNumRequest,
 ) (*GetSeqNumResponse, error) {
+	shard, err := s.shard(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return &GetSeqNumResponse{
-		SeqNum: s.coordinator.GetSeqNum(),
+		SeqNum: shard.GetSeqNum(),
 		NodeId: s.nodeId,
 	}, nil
 }

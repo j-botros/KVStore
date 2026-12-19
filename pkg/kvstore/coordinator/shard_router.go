@@ -24,9 +24,7 @@ type shardInfo struct {
 }
 
 func (s *shardInfo) ownsKey(key string) bool {
-	aboveMin := s.minKey == "" || key >= s.minKey
-	belowMax := s.maxKey == "" || key < s.maxKey
-	return aboveMin && belowMax
+	return inRange(key, s.minKey, s.maxKey)
 }
 
 // ShardRouter routes requests to the correct remote shard.
@@ -39,8 +37,8 @@ type ShardRouter struct {
 }
 
 // NewShardRouter builds a ShardRouter from the given per-shard configurations.
-// Only include shards that this node does NOT own — the coordinator handles its own
-// key range locally and will never call the router for those keys.
+// Only include shards this node does not replicate; the coordinator serves the
+// others from its own copy and never asks the router for them.
 func NewShardRouter(configs []ShardNodeConfig) *ShardRouter {
 	shards := make([]*shardInfo, 0, len(configs))
 	for _, c := range configs {

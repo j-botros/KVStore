@@ -25,6 +25,7 @@ func loadConfig(data []byte) (config, error) {
 // topology is this node's view of the cluster, resolved from the shard config.
 // It holds node IDs only; main.go resolves them to gRPC addresses and dials them.
 type topology struct {
+	shardID        string
 	minKey, maxKey string
 	isLeader       bool
 	leaderID       string        // this shard's leader; set only when !isLeader
@@ -40,6 +41,7 @@ func resolveTopology(cfg config, nodeID string) topology {
 	// Determine this node's key range and leadership role from the shard config.
 	for _, shard := range cfg.Cluster.Shards {
 		if shard.Leader == nodeID {
+			t.shardID = shard.Id
 			t.minKey = shard.StartKey
 			t.maxKey = shard.EndKey
 			t.isLeader = true
@@ -48,6 +50,7 @@ func resolveTopology(cfg config, nodeID string) topology {
 		}
 		for _, follower := range shard.Followers {
 			if follower == nodeID {
+				t.shardID = shard.Id
 				t.minKey = shard.StartKey
 				t.maxKey = shard.EndKey
 				// isLeader stays false

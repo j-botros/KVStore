@@ -98,7 +98,27 @@ func serve(t *testing.T, nodeID string, coord *coordinator.Coordinator) (*NodeCl
 	}
 	t.Cleanup(func() { conn.Close() })
 	client := NewKVStoreClient(conn)
-	return &NodeClientAdapter{client: client}, client
+	return &NodeClientAdapter{client: client, shardID: "s1"}, client
+}
+
+// newSingleShard builds a coordinator for a node that holds exactly one shard.
+func newSingleShard(
+	engine *storageengine.StorageEngine, router *coordinator.ShardRouter, leaderClient coordinator.NodeClient,
+	minKey, maxKey string, isLeader bool, followers []coordinator.NodeClient,
+) *coordinator.Coordinator {
+	return coordinator.NewCoordinator(router, coordinator.NewShard(coordinator.ShardConfig{
+		ID: "s1", MinKey: minKey, MaxKey: maxKey, IsLeader: isLeader,
+		Engine: engine, LeaderClient: leaderClient, Followers: followers,
+	}))
+}
+
+func mustShard(t *testing.T, c *coordinator.Coordinator) *coordinator.Shard {
+	t.Helper()
+	s, err := c.Shard("s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 type nodeOpts struct {
@@ -114,7 +134,7 @@ func newNode(t *testing.T, o nodeOpts) (*NodeClientAdapter, KVStoreClient, *coor
 	t.Helper()
 	chdirTemp(t)
 	engine := openEngine(t)
-	coord := coordinator.NewCoordinator(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
+	coord := newSingleShard(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
 	a, c := serve(t, "node-under-test", coord)
 	return a, c, coord, engine
 }
@@ -271,7 +291,7 @@ func TestGRPC_ReplicateEntry(t *testing.T) {
 		t.Fatal("replicate unknown op: want error, got nil")
 	}
 
-	resp, err := raw.ReplicateEntry(ctx, &ReplicateEntryRequest{Entry: nil})
+	resp, err := raw.ReplicateEntry(withShardID(ctx, "s1"), &ReplicateEntryRequest{Entry: nil})
 	if err != nil {
 		t.Fatalf("nil entry: transport err %v", err)
 	}
@@ -292,7 +312,7 @@ func TestGRPC_GetSeqNum(t *testing.T) {
 	if err != nil || seq != 3 {
 		t.Fatalf("GetSeqNum = (%d, %v), want 3", seq, err)
 	}
-	resp, err := raw.GetSeqNum(ctx, &GetSeqNumRequest{})
+	resp, err := raw.GetSeqNum(withShardID(ctx, "s1"), &GetSeqNumRequest{})
 	if err != nil || resp.NodeId != "node-under-test" {
 		t.Fatalf("raw GetSeqNum = (%+v, %v), want NodeId node-under-test", resp, err)
 	}
@@ -325,7 +345,7 @@ func TestGRPC_Replay_Chunking(t *testing.T) {
 			_, raw, coord, _ := newNode(t, nodeOpts{isLeader: true})
 			seed(t, coord, tc.n)
 
-			stream, err := raw.Replay(ctxT(t), &ReplayRequest{})
+			stream, err := raw.Replay(withShardID(ctxT(t), "s1"), &ReplayRequest{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -433,13 +453,13 @@ func TestGRPC_FollowerRecoversFromLeaderOverGRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	follower := coordinator.NewCoordinator(openEngine(t), coordinator.NewShardRouter(nil), leaderAdapter, "", "", false, nil)
+	follower := newSingleShard(openEngine(t), coordinator.NewShardRouter(nil), leaderAdapter, "", "", false, nil)
 	// The shared WAL makes the follower's disk look non-empty; that is fine
 	// because it is behind (seq 0 < 601) and recovers anyway.
 	if err := follower.RecoverIfNeeded(ctxT(t)); err != nil {
 		t.Fatalf("RecoverIfNeeded: %v", err)
 	}
-	if got := follower.GetSeqNum(); got != 601 {
+	if got := mustShard(t, follower).GetSeqNum(); got != 601 {
 		t.Fatalf("follower seq after recovery = %d, want 601", got)
 	}
 	for _, i := range []int{0, 499, 500, 599} {
@@ -451,5 +471,38 @@ func TestGRPC_FollowerRecoversFromLeaderOverGRPC(t *testing.T) {
 	}
 	if _, err := follower.Get(context.Background(), "key-00007"); !errors.Is(err, coordinator.ErrNotFound) {
 		t.Fatalf("follower Get(deleted key) err = %v, want ErrNotFound", err)
+	}
+}
+
+// Replication RPCs must reach the shard they name, and only that one.
+func TestGRPC_ReplicationRPCs_AddressOneShard(t *testing.T) {
+	root := t.TempDir()
+	newShard := func(id, minKey, maxKey string) *coordinator.Shard {
+		t.Helper()
+		e, err := storageengine.OpenStorageEngine(root+"/"+id, 64<<20, 64<<20, 4096, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return coordinator.NewShard(coordinator.ShardConfig{ID: id, MinKey: minKey, MaxKey: maxKey, Engine: e})
+	}
+	coord := coordinator.NewCoordinator(coordinator.NewShardRouter(nil), newShard("low", "", "M"), newShard("high", "M", ""))
+	a, _ := serve(t, "n", coord)
+	ctx := ctxT(t)
+
+	if err := a.ForShard("high").ReplicateEntry(ctx, coordinator.LogEntry{SeqNum: 1, Operation: "PUT", Key: "Z", Value: []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int{"low": 0, "high": 1} {
+		got := 0
+		err := a.ForShard(id).ReplaySnapshot(ctx, 0, func(_ uint64, entries []coordinator.LogEntry, _ bool) error {
+			got += len(entries)
+			return nil
+		})
+		if err != nil || got != want {
+			t.Errorf("shard %s holds %d entries (err %v), want %d", id, got, err, want)
+		}
+	}
+	if _, err := a.ForShard("nope").GetSeqNum(ctx); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("GetSeqNum on an unknown shard = %v, want FailedPrecondition", err)
 	}
 }

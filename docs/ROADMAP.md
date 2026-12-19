@@ -8,9 +8,8 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 1. Per-shard storage engines — `feature/1-per-shard-engines`
 - [x] 1.1 Storage engine takes its data directory as a parameter
-- [ ] 1.2 Coordinator holds a list of shards, each with its own engine, role, range and peers
-- [ ] 1.3 Topology resolves every shard a node belongs to, and the cluster config is validated (B-6)
-- [ ] 1.4 Replication RPCs carry a shard ID; `main` opens one engine per shard under `data_dir`
+- [x] 1.2 Coordinator holds a list of shards, each with its own engine, role, range and peers; replication RPCs carry a shard ID
+- [ ] 1.3 Topology resolves every shard a node belongs to, the cluster config is validated, and `main` opens one engine per shard under `data_dir` (B-6)
 
 ## 2. Storage engine durability — `feature/2-engine-durability`
 - [ ] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)

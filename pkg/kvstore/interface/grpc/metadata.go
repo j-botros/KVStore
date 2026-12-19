@@ -1,0 +1,25 @@
+package grpc
+
+import (
+	"context"
+
+	"google.golang.org/grpc/metadata"
+)
+
+// Replication and recovery RPCs act on one shard. Its ID travels as gRPC
+// metadata next to the request, because it is routing information rather than
+// part of the replicated data.
+const shardIDKey = "kv-shard-id"
+
+// withShardID adds the shard an RPC acts on to its outgoing metadata.
+func withShardID(ctx context.Context, shardID string) context.Context {
+	return metadata.AppendToOutgoingContext(ctx, shardIDKey, shardID)
+}
+
+// incoming returns a metadata value sent by the caller, or "" if it is absent.
+func incoming(ctx context.Context, key string) string {
+	if v := metadata.ValueFromIncomingContext(ctx, key); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
