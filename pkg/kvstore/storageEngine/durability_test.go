@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -355,5 +356,128 @@ func TestManifest_SeqSurvivesPrunedTombstone(t *testing.T) {
 	toL1(t, e)
 	if got, want := openTest(t, dir).nextSeq, e.nextSeq; got != want {
 		t.Errorf("nextSeq after restart = %d, want %d", got, want)
+	}
+}
+
+/* ====================================================================================
+	CORRUPTION
+==================================================================================== */
+
+// Whatever is wrong with an SSTable, the engine opens, keeps every readable
+// entry, reports the damage, and still works after another restart.
+func TestCorruption_EngineOpensWithValidData(t *testing.T) {
+	const n = 300 // several blocks
+	key := func(i int) string { return fmt.Sprintf("k%03d", i) }
+	val := strings.Repeat("v", 50)
+
+	cases := []struct {
+		name    string
+		corrupt func(t *testing.T, path string, size int64)
+		minKept int // at least this many of the n entries must survive
+	}{
+		{"one bad entry", func(t *testing.T, path string, _ int64) { writeAt(t, path, 5000, []byte{0xFF, 0xFF, 0xFF}) }, n - 70},
+		{"bad footer", func(t *testing.T, path string, size int64) { writeAt(t, path, size-8, make([]byte, 8)) }, n},
+		{"bad index offset", func(t *testing.T, path string, size int64) {
+			writeAt(t, path, size-FOOTER_SIZE, bytes.Repeat([]byte{0xFF}, 8))
+		}, n},
+		{"cut in half", func(t *testing.T, path string, size int64) { truncate(t, path, size/2) }, n/2 - 10},
+		{"a few bytes", func(t *testing.T, path string, _ int64) { truncate(t, path, 7) }, 0},
+		{"empty", func(t *testing.T, path string, _ int64) { truncate(t, path, 0) }, 0},
+		{"missing", func(t *testing.T, path string, _ int64) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			e := openTest(t, dir)
+			e.mu.Lock() // fill the memtable without one fsync per key
+			for i := 0; i < n; i++ {
+				e.active.memtable.insert(key(i), []byte(val), e.nextSeq)
+				e.active.wal.lastSeq = e.nextSeq
+				e.nextSeq++
+			}
+			e.mu.Unlock()
+			if err := e.flush(); err != nil {
+				t.Fatal(err)
+			}
+			path := e.sstables.levels[0].sstList[0].path()
+			mustPut(t, e, "other", "ok")
+			if err := e.flush(); err != nil {
+				t.Fatal(err)
+			}
+			if e.Damaged() {
+				t.Fatal("Damaged() = true before any corruption")
+			}
+			fi, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.corrupt(t, path, fi.Size())
+
+			for restart := 1; restart <= 2; restart++ {
+				e = openTest(t, dir)
+				if !e.Damaged() {
+					t.Errorf("restart %d: Damaged() = false", restart)
+				}
+				assertValue(t, e, "other", "ok")
+				kept := 0
+				for i := 0; i < n; i++ {
+					v, err := e.Get(key(i))
+					if err == nil && string(v) == val {
+						kept++
+					} else if !errors.Is(err, ErrKeyNotFound) {
+						t.Fatalf("restart %d: Get(%s) = (%q, %v)", restart, key(i), v, err)
+					}
+				}
+				if kept < tc.minKept {
+					t.Errorf("restart %d: %d of %d entries kept, want at least %d", restart, kept, n, tc.minKept)
+				}
+				if e.nextSeq != n+2 {
+					t.Errorf("restart %d: nextSeq = %d, want %d", restart, e.nextSeq, n+2)
+				}
+			}
+			mustPut(t, e, "later", "1")
+			if err := e.flush(); err != nil {
+				t.Fatal(err)
+			}
+			assertValue(t, openTest(t, dir), "later", "1")
+		})
+	}
+}
+
+func TestCorruption_BadManifestFallsBackToFiles(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	mustPut(t, e, "k", "v")
+	if err := e.flush(); err != nil {
+		t.Fatal(err)
+	}
+	writeAt(t, filepath.Join(dir, manifestName), 0, []byte("not json"))
+	e = openTest(t, dir)
+	assertValue(t, e, "k", "v")
+	if !e.Damaged() {
+		t.Error("Damaged() = false after losing the manifest")
+	}
+}
+
+func writeAt(t *testing.T, path string, off int64, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt(data, off); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func truncate(t *testing.T, path string, size int64) {
+	t.Helper()
+	if err := os.Truncate(path, size); err != nil {
+		t.Fatal(err)
 	}
 }

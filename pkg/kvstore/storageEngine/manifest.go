@@ -3,7 +3,7 @@ package storageengine
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 )
@@ -27,7 +27,8 @@ type manifestFile struct {
 }
 
 // readManifest loads the manifest in dir. It returns nil if there is none, as in
-// a new engine or one written before manifests existed.
+// a new engine or one written before manifests existed. An unreadable manifest is
+// set aside and counts as none, so every SSTable on disk is used.
 func readManifest(dir string) (*manifest, error) {
 	data, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if errors.Is(err, os.ErrNotExist) {
@@ -37,7 +38,9 @@ func readManifest(dir string) (*manifest, error) {
 	}
 	var m manifest
 	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("%w: %s: %v", ErrBadFile, manifestName, err)
+		path := filepath.Join(dir, manifestName)
+		log.Printf("readManifest: %s is corrupt, using every SSTable found: %v", path, err)
+		return nil, os.Rename(path, path+corruptSuffix)
 	}
 	return &m, nil
 }

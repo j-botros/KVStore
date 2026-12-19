@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1105,6 +1106,15 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 //   - ErrBadFile: Thrown if the magic number at the end of the file is incorrect.
 //   - Throws errors if seeking or reading data from the file fails.
 func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint64, err error) {
+	fi, err := sstFile.Stat()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	dataEnd := uint64(fi.Size()) - FOOTER_SIZE
+	if fi.Size() < FOOTER_SIZE {
+		return nil, nil, 0, ErrBadFile
+	}
+
 	_, err = sstFile.Seek(-FOOTER_SIZE, io.SeekEnd)
 	if err != nil {
 		return nil, nil, 0, err
@@ -1125,6 +1135,12 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 	// Instantiate index
 	indexOffset = binary.LittleEndian.Uint64(buf[0:8])
 	indexLength := binary.LittleEndian.Uint64(buf[8:16])
+	bloomOffset := binary.LittleEndian.Uint64(buf[16:24])
+	bloomLength := binary.LittleEndian.Uint64(buf[24:32])
+	if indexOffset > dataEnd || indexLength > dataEnd-indexOffset ||
+		bloomOffset > dataEnd || bloomLength > dataEnd-bloomOffset {
+		return nil, nil, 0, ErrBadFile
+	}
 
 	slice := make(index, 0)
 	idx = &slice
@@ -1140,6 +1156,9 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 			return nil, nil, 0, err
 		}
 
+		if int64(keyLength) > remaining(r) {
+			return nil, nil, 0, ErrBadFile
+		}
 		keyBuf := make([]byte, keyLength)
 		_, err = io.ReadFull(r, keyBuf)
 		if err != nil {
@@ -1165,9 +1184,6 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 	}
 
 	// Instantiate bloom filter
-	bloomOffset := binary.LittleEndian.Uint64(buf[16:24])
-	bloomLength := binary.LittleEndian.Uint64(buf[24:32])
-
 	bfBuf := make([]byte, bloomLength)
 	_, err = sstFile.ReadAt(bfBuf, int64(bloomOffset))
 	if err != nil {
@@ -1220,7 +1236,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 		return nil, fmt.Errorf("replaySst %q: %w", fpath, err)
 	}
 	if len(*idx) == 0 {
-		return nil, fmt.Errorf("replaySst %q: index is empty", fpath)
+		return nil, fmt.Errorf("replaySst %q: %w: index is empty", fpath, ErrBadFile)
 	}
 
 	// --- Derive startKey and endKey from index ---
@@ -1360,6 +1376,12 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 			}
 
 			s, err := replaySst(fpath, crcTable)
+			if isCorrupt(err) {
+				log.Printf("rebuildSstables: %v", err)
+				if s, err = salvageSst(fpath, crcTable); s == nil && err == nil {
+					continue // nothing in it was readable
+				}
+			}
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
 			}
@@ -1382,8 +1404,17 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 		}
 	}
 
-	if len(listed) > 0 {
-		return nil, 0, 0, fmt.Errorf("rebuildSstables: %w: SSTables listed in the manifest are missing: %v", ErrBadFile, listed)
+	// A listed file that is gone counts as corrupt. Leave a marker for it, so the
+	// loss is still known after the next manifest no longer lists the file.
+	for f := range listed {
+		fpath := filepath.Join(sstLevelDir(dir, f.Level), fmt.Sprintf("%d.sst", f.Filenum))
+		log.Printf("rebuildSstables: %s is missing", fpath)
+		if err := os.MkdirAll(filepath.Dir(fpath), 0755); err != nil {
+			return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+		}
+		if err := writeFileSync(fpath+corruptSuffix, nil); err != nil {
+			return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+		}
 	}
 
 	return ssts, maxSeq, maxFilenum, nil

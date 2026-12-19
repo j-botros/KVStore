@@ -884,7 +884,7 @@ func TestRebuildEngine_NonLogFilesIgnored(t *testing.T) {
 }
 
 // TestRebuildEngine_CorruptSst verifies that a corrupt SST (zeroed magic bytes)
-// causes rebuildEngine to return a non-nil error.
+// does not stop the engine from opening, and marks it as damaged.
 func TestRebuildEngine_CorruptSst(t *testing.T) {
 	live := newTestEngine(t)
 	live.Put("k", []byte("v"))
@@ -913,9 +913,15 @@ func TestRebuildEngine_CorruptSst(t *testing.T) {
 	f.WriteAt([]byte{0, 0, 0, 0, 0, 0, 0, 0}, fi.Size()-8)
 	f.Close()
 
-	_, err = rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
-	if err == nil {
-		t.Fatal("expected error for corrupt SST, got nil")
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	if err != nil {
+		t.Fatalf("rebuildEngine: %v", err)
+	}
+	if !e.Damaged() {
+		t.Error("Damaged() = false after a corrupt SST")
+	}
+	if v, err := e.Get("k"); err != nil || string(v) != "v" {
+		t.Errorf("Get(k) = (%q, %v), want the salvaged v", v, err)
 	}
 }
 

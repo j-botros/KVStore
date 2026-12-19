@@ -200,9 +200,6 @@ func replayWal(dir string, logNumber uint64, maxSeqFromSsts uint64, crcTable *cr
 	return ml, nil
 }
 
-// corruptSuffix marks files set aside because they could not be read.
-const corruptSuffix = ".corrupt"
-
 // cutWalTail moves everything from offset on out of a WAL and into a .corrupt
 // file next to it. The WAL must end at its last good entry: replay stops at the
 // first bad one, so anything appended after it would be lost on the next restart.
