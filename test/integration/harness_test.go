@@ -179,6 +179,13 @@ func freePorts(n int) ([]ports, error) {
 	next := func() (int, error) {
 		for range 1000 {
 			port := 20000 + int(nextPort.Add(1)-20000)%28000
+			// Check both: macOS lets a node listen on all interfaces while another
+			// program holds the port on localhost, which then gets the requests.
+			local, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+			if err != nil {
+				continue
+			}
+			local.Close()
 			if l, err := net.Listen("tcp", fmt.Sprintf(":%d", port)); err == nil {
 				ls = append(ls, l)
 				return port, nil
@@ -450,7 +457,8 @@ func (n *node) logs() string {
 	HTTP + gRPC CLIENT HELPERS
 ==================================================================================== */
 
-var httpClient = &http.Client{Timeout: httpClientTime}
+// It keeps enough connections open for all of a test's workers to reuse theirs.
+var httpClient = &http.Client{Timeout: httpClientTime, Transport: &http.Transport{MaxIdleConnsPerHost: 64}}
 
 type result struct {
 	status int

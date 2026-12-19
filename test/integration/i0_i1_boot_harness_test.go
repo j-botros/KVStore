@@ -3,6 +3,8 @@
 package integration
 
 import (
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,5 +129,22 @@ func TestI1_NodeLifecycle(t *testing.T) {
 	c.startNode(n)
 	if err := n.isAbsent("life"); err != nil {
 		t.Fatalf("after wipe+restart: %v", err)
+	}
+}
+
+// A port that another program holds on localhost only must not be handed out.
+func TestI1_FreePortsSkipsLocalhostListeners(t *testing.T) {
+	held := 20000 + int(nextPort.Load()+1-20000)%28000
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", held))
+	if err != nil {
+		t.Skipf("port %d is taken already: %v", held, err)
+	}
+	defer l.Close()
+	ps, err := freePorts(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ps[0].http == held || ps[0].grpc == held {
+		t.Errorf("freePorts returned port %d, which is in use on 127.0.0.1", held)
 	}
 }
