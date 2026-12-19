@@ -135,6 +135,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 			role = "leader"
 			for _, id := range s.Followers {
 				sc.Followers = append(sc.Followers, peers[id].ForShard(s.Id))
+				sc.FollowerIDs = append(sc.FollowerIDs, id)
 			}
 		} else {
 			sc.LeaderClient = peers[s.Leader].ForShard(s.Id)

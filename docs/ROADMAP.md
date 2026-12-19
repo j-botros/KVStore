@@ -40,7 +40,7 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 5.4 Connections to a restarted or frozen peer recover quickly
 
 ## 6. Observability — `feature/6-observability`
-- [ ] 6.1 Replication lag, total disk usage and key-value size metrics
+- [x] 6.1 Replication lag, total disk usage and key-value size metrics
 - [ ] 6.2 Structured JSON logs for failures, recovery, flush and compaction
 - [ ] 6.3 Service info reports the node ID (B-I13)
 

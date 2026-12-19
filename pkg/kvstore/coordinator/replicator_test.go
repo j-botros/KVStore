@@ -82,7 +82,7 @@ func TestReplicator_RetriesInOrder(t *testing.T) {
 func TestReplicator_QueueIsBounded(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	r := newReplicator(ctx, "s1", &flakyFollower{down: true})
+	r := newReplicator(ctx, "s1", "f1", &flakyFollower{down: true})
 	const extra = 100
 	for i := 1; i <= maxQueuedEntries+extra; i++ {
 		r.enqueue(LogEntry{SeqNum: uint64(i)})

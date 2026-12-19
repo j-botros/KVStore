@@ -751,6 +751,7 @@ type StorageEngineStats struct {
 	MemtableSizeBytes     uint64
 	WalSizeBytes          uint64
 	SstableDiskUsageBytes uint64
+	DiskUsageBytes        uint64 // every file of the engine, including set-aside corrupt ones
 	KeysTotal             int64
 	DataBytes             int64 // total size of live keys and values
 	CompactionRunsTotal   uint64
@@ -777,6 +778,7 @@ func (e *StorageEngine) Stats() StorageEngineStats {
 		MemtableSizeBytes:     memSize,
 		WalSizeBytes:          walSize,
 		SstableDiskUsageBytes: sstSize,
+		DiskUsageBytes:        dirSizeBytes(e.dir),
 		KeysTotal:             e.keysTotal.Load(),
 		DataBytes:             e.dataBytes.Load(),
 		CompactionRunsTotal:   e.compactionRuns.Load(),

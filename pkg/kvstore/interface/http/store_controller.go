@@ -125,6 +125,8 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "failed to put key-value")
 		return
 	}
+	KeySizeBytes.Observe(float64(len(body.Key)))
+	ValueSizeBytes.Observe(float64(len(body.Value)))
 
 	w.WriteHeader(http.StatusOK)
 }

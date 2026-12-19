@@ -433,6 +433,7 @@ func (s *Shard) recoverFollower(ctx context.Context, onlyIfStuck bool) error {
 	if err != nil {
 		return fmt.Errorf("ask the leader for its position: %w", err)
 	}
+	s.leaderSeq.Store(leader.SeqNum)
 	mine, damaged := s.position(), s.engine.Damaged()
 	progressed := mine != s.lastChecked
 	s.lastChecked = mine
