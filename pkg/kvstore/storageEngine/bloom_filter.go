@@ -1,89 +1,66 @@
 package storageengine
 
-import (
-	"hash/fnv"
+import "hash/fnv"
+
+// Ten bits per key and seven hashes let about 1% of absent keys through.
+const (
+	bloomBitsPerKey = 10
+	bloomHashes     = 7
 )
 
-// bloomFilter represents a probabilistic data structure used to test whether an element is a member of a set.
-// It is used in the storage engine within each SSTable to quickly check if a key might exist in that SSTable
-// before performing expensive disk reads.
+// bloomFilter tells, without a disk read, that an SSTable does not hold a key. It
+// can be wrong in one direction only: an absent key may look present.
 type bloomFilter struct {
 	bitstring []byte
-	numHashes uint64
-	numKeys   uint64
 }
 
-// newBloomFilter creates and initializes a new bloom filter.
-//
-// Parameters:
-//   - numKeys (uint64): The expected number of keys to be inserted into the bloom filter.
-//
-// Returns:
-//   - *bloomFilter: A pointer to the newly created bloom filter.
-//
-// Errors:
-//   - None
-func newBloomFilter(numKeys uint64) *bloomFilter {
-	return &bloomFilter{
-		bitstring: make([]byte, (10*numKeys+7)/8),
-		numKeys:   numKeys,
+// newBloomFilter builds a filter from the bloomHash of every key in an SSTable,
+// deleted keys included. Their tombstones have to be found too.
+func newBloomFilter(hashes []uint64) *bloomFilter {
+	bf := &bloomFilter{bitstring: make([]byte, (bloomBitsPerKey*len(hashes)+7)/8)}
+	for _, h := range hashes {
+		for i := range uint64(bloomHashes) {
+			bit := bf.bit(h, i)
+			bf.bitstring[bit/8] |= 1 << (bit % 8)
+		}
 	}
+	return bf
 }
 
-// setBloomBits hashes the given key and sets the corresponding bits in the bloom filter.
-//
-// Parameters:
-//   - key (string): The key string to insert into the bloom filter.
-//
-// Returns:
-//   - None
-//
-// Errors:
-//   - None
-func (bf *bloomFilter) setBloomBits(key string) {
-	// Compute two independent hashes once
-	h1 := fnv.New64()
-	h1.Write([]byte(key))
-	a := uint64(h1.Sum64())
-
-	h2 := fnv.New64()
-	h2.Write([]byte(key))
-	b := uint64(h2.Sum64())
-
-	// Derive k indices from the two hashes (no seed needed)
-	for i := uint64(0); i < bf.numHashes; i++ {
-		index := (a + i*b) % bf.numKeys
-		bf.bitstring[index/8] |= 1 << (index % 8)
-	}
-}
-
-// keyNotPresent checks if the given key is definitely not in the bloom filter.
-//
-// Parameters:
-//   - key (string): The key to check for absence in the bloom filter.
-//
-// Returns:
-//   - bool: True if the key is definitely not present, false if the key might be present.
-//
-// Errors:
-//   - None
+// keyNotPresent reports whether the key is definitely absent.
 func (bf *bloomFilter) keyNotPresent(key string) bool {
-	// Compute two independent hashes once
-	h1 := fnv.New64()
-	h1.Write([]byte(key))
-	a := uint64(h1.Sum64())
-
-	h2 := fnv.New64()
-	h2.Write([]byte(key))
-	b := uint64(h2.Sum64())
-
-	// Derive k indices from the two hashes (no seed needed)
-	for i := uint64(0); i < bf.numHashes; i++ {
-		index := (a + i*b) % bf.numKeys
-
-		if bf.bitstring[index/8]&(1<<(index%8)) == 0 {
+	if len(bf.bitstring) == 0 {
+		return false // no filter: the key may be present
+	}
+	h := bloomHash(key)
+	for i := range uint64(bloomHashes) {
+		bit := bf.bit(h, i)
+		if bf.bitstring[bit/8]&(1<<(bit%8)) == 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// bit returns the position of a key's i-th bit. The positions come from two
+// hashes, which works as well as computing bloomHashes separate ones.
+func (bf *bloomFilter) bit(h, i uint64) uint64 {
+	step := mix(h) | 1
+	return (h + i*step) % uint64(8*len(bf.bitstring))
+}
+
+// bloomHash hashes a key for newBloomFilter.
+func bloomHash(key string) uint64 {
+	f := fnv.New64a()
+	f.Write([]byte(key))
+	return mix(f.Sum64())
+}
+
+// mix spreads every input bit over the whole result (the splitmix64 finalizer).
+// FNV alone leaves similar keys with similar hashes.
+func mix(x uint64) uint64 {
+	x += 0x9e3779b97f4a7c15
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
 }

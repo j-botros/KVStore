@@ -77,7 +77,7 @@ The heavy-lifter for disk I/O, binary searching, and leveled compaction logic.
   - `sst.compact()`: The core two-pointer merge algorithm for merging multiple sorted SST streams.
 
 ### `bloom_filter.go`
-A space-efficient probabilistic data structure used inside each SSTable to prevent unnecessary, expensive disk reads for keys that don't exist in that file. **It currently has no effect** because `numHashes` is never set; see `docs/ROADMAP.md`.
+A space-efficient probabilistic data structure used inside each SSTable to prevent unnecessary, expensive disk reads for keys that don't exist in that file. It uses 10 bits per key, and about 1% of absent keys still cause a read. Filters are rebuilt from the keys when the engine opens, so a stored filter is never trusted to rule a key out.
 - **Key Structs**: `bloomFilter`.
 
 ### `engine_errors.go`
@@ -104,7 +104,7 @@ go test ./pkg/kvstore/storageEngine -run 'TestNewWal|TestWriteLog|TestReplayWal'
 go test ./pkg/kvstore/storageEngine -run 'TestNewNode|TestNewMemtable|TestMemtable|TestRandomLevel' -v -count=1  # memtable
 go test ./pkg/kvstore/storageEngine -run 'TestNewSst|TestNewBlock|TestSst|TestSstables|TestReplaySst|TestRebuildSstables|TestIndex' -v -count=1  # SSTables
 go test ./pkg/kvstore/storageEngine -run 'TestCompact' -v -count=1                  # compaction
-go test ./pkg/kvstore/storageEngine -run 'TestNewBloomFilter|TestBloomFilter|TestSetBloomBits|TestKeyNotPresent' -v -count=1  # bloom filter
+go test ./pkg/kvstore/storageEngine -run TestBloomFilter -v -count=1  # bloom filter
 go test ./pkg/kvstore/storageEngine -run TestScan -v -count=1                       # Scan
 go test ./pkg/kvstore/storageEngine -run 'TestStorageEngine|TestRebuildEngine|TestOpenStorageEngine' -v -count=1  # engine
 

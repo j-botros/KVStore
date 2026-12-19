@@ -235,7 +235,7 @@ func TestNewSst_MultiBlock(t *testing.T) {
 }
 
 // TestNewSst_FooterRoundTrip writes an SST via newSst then calls readFooter to
-// verify the footer, index, and bloom filter are all written and parsed correctly.
+// verify the footer and index are written and parsed correctly.
 func TestNewSst_FooterRoundTrip(t *testing.T) {
 	setupTestDir(t)
 	crcTab := crc32.MakeTable(crc32.Castagnoli)
@@ -259,7 +259,7 @@ func TestNewSst_FooterRoundTrip(t *testing.T) {
 		t.Fatalf("open sst file: %v", err)
 	}
 	defer f.Close()
-	idx, bf, _, err := readFooter(f)
+	idx, _, err := readFooter(f)
 	if err != nil {
 		t.Fatalf("readFooter: %v", err)
 	}
@@ -271,16 +271,6 @@ func TestNewSst_FooterRoundTrip(t *testing.T) {
 	last := (*idx)[len(*idx)-1]
 	if last.lastKey != "cherry" {
 		t.Errorf("index last block lastKey = %q, want %q", last.lastKey, "cherry")
-	}
-
-	// Bloom filter must be present and report inserted keys as potentially present.
-	if bf == nil {
-		t.Fatal("readFooter returned nil bloom filter")
-	}
-	for _, e := range entries {
-		if bf.keyNotPresent(e.key) {
-			t.Errorf("bloom filter reports %q not present after readFooter, want present", e.key)
-		}
 	}
 }
 
@@ -533,7 +523,7 @@ func TestSst_ReadFooter(t *testing.T) {
 		t.Fatalf("open sst file: %v", err)
 	}
 	defer f.Close()
-	idx, bf, _, err := readFooter(f)
+	idx, _, err := readFooter(f)
 	if err != nil {
 		t.Fatalf("readFooter: %v", err)
 	}
@@ -547,14 +537,6 @@ func TestSst_ReadFooter(t *testing.T) {
 	}
 	if (*idx)[0].prevBlockKey != "" {
 		t.Errorf("index[0].prevBlockKey = %q, want \"\"", (*idx)[0].prevBlockKey)
-	}
-
-	// Verify bloom filter
-	if bf == nil {
-		t.Fatal("bloom filter is nil")
-	}
-	if len(bf.bitstring) == 0 {
-		t.Error("bloom filter bitstring is empty")
 	}
 }
 
@@ -587,7 +569,7 @@ func TestSst_ReadFooter_BadMagic(t *testing.T) {
 		t.Fatalf("open sst file: %v", err)
 	}
 	defer f2.Close()
-	_, _, _, err = readFooter(f2)
+	_, _, err = readFooter(f2)
 	if err != ErrBadFile {
 		t.Errorf("readFooter with bad magic: err = %v, want ErrBadFile", err)
 	}

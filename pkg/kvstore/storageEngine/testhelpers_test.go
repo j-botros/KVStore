@@ -82,10 +82,11 @@ func writeSyntheticSST(t *testing.T, level int, filenum uint64, entries []testEn
 
 	// ── Bloom filter ────────────────────────────────────────────
 	bloomOffset := indexOffset + indexLength
-	bf := newBloomFilter(uint64(len(entries)))
+	var keyHashes []uint64
 	for _, e := range entries {
-		bf.setBloomBits(e.key)
+		keyHashes = append(keyHashes, bloomHash(e.key))
 	}
+	bf := newBloomFilter(keyHashes)
 	bloomBuf := bf.bitstring
 	bloomLength := uint64(len(bloomBuf))
 

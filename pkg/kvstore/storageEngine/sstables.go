@@ -341,9 +341,7 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 		crcTable: crcTable,
 	}
 
-	// Create bloom filter
-	bf := newBloomFilter(memtable.numKeys)
-	sst.bloomFilter = bf
+	var keyHashes []uint64 // for the bloom filter
 
 	// Create file
 	filename := sst.path()
@@ -393,8 +391,7 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 	}
 
 	for curr != nil {
-		// Add key to bloom filter
-		sst.bloomFilter.setBloomBits(curr.key)
+		keyHashes = append(keyHashes, bloomHash(curr.key))
 
 		// Format: seq(8) tombstone(1) keyLength(4) key valueLength(4) value checksum(4)
 		entryBuf := new(bytes.Buffer)
@@ -454,8 +451,9 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 	indexLength := uint64(fileBuffer.Len()) - indexOffset
 
 	// --- Bloom filter section ---
+	sst.bloomFilter = newBloomFilter(keyHashes)
 	bloomOffset := uint64(fileBuffer.Len())
-	fileBuffer.Write(bf.bitstring)
+	fileBuffer.Write(sst.bloomFilter.bitstring)
 	bloomLength := uint64(fileBuffer.Len()) - bloomOffset
 
 	// --- Footer section (40 bytes) ---
@@ -559,12 +557,12 @@ type compactionWriter struct {
 	currentBlockOffset uint64
 	prevBlockKey       string
 
-	idx      index
-	bf       *bloomFilter
-	startKey string
-	endKey   string
-	lastSeq  uint64
-	numKeys  uint64
+	idx       index
+	keyHashes []uint64 // for the bloom filter
+	startKey  string
+	endKey    string
+	lastSeq   uint64
+	numKeys   uint64
 }
 
 // newCompactionWriter creates a writer to build a new SSTable during compaction.
@@ -596,7 +594,6 @@ func newCompactionWriter(s *sst) (*compactionWriter, error) {
 		fileBuffer:      new(bytes.Buffer),
 		currentBlockBuf: new(bytes.Buffer),
 		idx:             make(index, 0),
-		bf:              newBloomFilter(0),
 	}, nil
 }
 
@@ -634,7 +631,7 @@ func (cw *compactionWriter) flushBlock() {
 // Errors:
 //   - None
 func (cw *compactionWriter) writeEntry(e *entry) {
-	cw.bf.setBloomBits(e.key)
+	cw.keyHashes = append(cw.keyHashes, bloomHash(e.key))
 
 	entryBuf := new(bytes.Buffer)
 	binary.Write(entryBuf, binary.LittleEndian, e.seq)
@@ -681,7 +678,7 @@ func (cw *compactionWriter) finalize() error {
 	}
 
 	// Update sst metadata
-	cw.sst.bloomFilter = cw.bf
+	cw.sst.bloomFilter = newBloomFilter(cw.keyHashes)
 	cw.sst.index = &cw.idx
 	cw.sst.startKey = cw.startKey
 	cw.sst.endKey = cw.endKey
@@ -701,7 +698,7 @@ func (cw *compactionWriter) finalize() error {
 
 	// Bloom filter section
 	bloomOffset := uint64(cw.fileBuffer.Len())
-	cw.fileBuffer.Write(cw.bf.bitstring)
+	cw.fileBuffer.Write(cw.sst.bloomFilter.bitstring)
 	bloomLength := uint64(cw.fileBuffer.Len()) - bloomOffset
 
 	// Footer: indexOffset(8) indexLength(8) bloomOffset(8) bloomLength(8) magic(8)
@@ -1093,7 +1090,9 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 	return 0, 0, ErrKeyNotFound
 }
 
-// readFooter reads the footer, index, and bloom filter from an open SST file.
+// readFooter reads the footer and index from an open SST file. It does not return
+// the stored bloom filter: earlier versions wrote empty ones, and replaySst reads
+// every key anyway, so it builds a new one.
 // The file offset is not assumed; the function seeks to the footer itself.
 //
 // Parameters:
@@ -1101,38 +1100,37 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 //
 // Returns:
 //   - idx (*index): A pointer to the parsed index list.
-//   - bf (*bloomFilter): A pointer to the parsed bloom filter.
 //   - indexOffset (uint64): The file offset where the index begins (and data blocks end).
 //   - err (error): An error if reading or parsing the footer fails.
 //
 // Errors:
 //   - ErrBadFile: Thrown if the magic number at the end of the file is incorrect.
 //   - Throws errors if seeking or reading data from the file fails.
-func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint64, err error) {
+func readFooter(sstFile *os.File) (idx *index, indexOffset uint64, err error) {
 	fi, err := sstFile.Stat()
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
 	dataEnd := uint64(fi.Size()) - FOOTER_SIZE
 	if fi.Size() < FOOTER_SIZE {
-		return nil, nil, 0, ErrBadFile
+		return nil, 0, ErrBadFile
 	}
 
 	_, err = sstFile.Seek(-FOOTER_SIZE, io.SeekEnd)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
 
 	buf := make([]byte, FOOTER_SIZE)
 	_, err = io.ReadFull(sstFile, buf)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, 0, err
 	}
 
 	// Verify magic
 	magic := binary.LittleEndian.Uint64(buf[32:40])
 	if magic != FOOTER_MAGIC {
-		return nil, nil, 0, ErrBadFile
+		return nil, 0, ErrBadFile
 	}
 
 	// Instantiate index
@@ -1142,7 +1140,7 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 	bloomLength := binary.LittleEndian.Uint64(buf[24:32])
 	if indexOffset > dataEnd || indexLength > dataEnd-indexOffset ||
 		bloomOffset > dataEnd || bloomLength > dataEnd-bloomOffset {
-		return nil, nil, 0, ErrBadFile
+		return nil, 0, ErrBadFile
 	}
 
 	slice := make(index, 0)
@@ -1156,29 +1154,29 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 		if err == io.EOF {
 			break
 		} else if err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 
 		if int64(keyLength) > remaining(r) {
-			return nil, nil, 0, ErrBadFile
+			return nil, 0, ErrBadFile
 		}
 		keyBuf := make([]byte, keyLength)
 		_, err = io.ReadFull(r, keyBuf)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 		lastKey := string(keyBuf)
 
 		var offset uint64
 		err = binary.Read(r, binary.LittleEndian, &offset)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 
 		var length uint64
 		err = binary.Read(r, binary.LittleEndian, &length)
 		if err != nil {
-			return nil, nil, 0, err
+			return nil, 0, err
 		}
 
 		block := newBlock(lastKey, offset, length, prevBlockKey)
@@ -1186,17 +1184,7 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 		prevBlockKey = lastKey
 	}
 
-	// Instantiate bloom filter
-	bfBuf := make([]byte, bloomLength)
-	_, err = sstFile.ReadAt(bfBuf, int64(bloomOffset))
-	if err != nil {
-		return nil, nil, 0, err
-	}
-
-	bf = newBloomFilter(bloomLength)
-	bf.bitstring = bfBuf
-
-	return idx, bf, indexOffset, nil
+	return idx, indexOffset, nil
 }
 
 // replaySst opens an SST file on disk and reconstructs the in-memory sst struct
@@ -1234,7 +1222,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 	defer sstFile.Close()
 
 	// --- Read footer ---
-	idx, bf, indexOffset, err := readFooter(sstFile)
+	idx, indexOffset, err := readFooter(sstFile)
 	if err != nil {
 		return nil, fmt.Errorf("replaySst %q: %w", fpath, err)
 	}
@@ -1255,8 +1243,9 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 	}
 	startKey := firstEntry.key
 
-	// --- Derive lastSeq by scanning all data blocks ---
+	// --- Derive lastSeq and the bloom filter by scanning all data blocks ---
 	lastSeq := uint64(0)
+	var keyHashes []uint64
 	for _, blk := range *idx {
 		r := io.NewSectionReader(sstFile, int64(blk.offset), int64(blk.length))
 		for {
@@ -1266,9 +1255,8 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 			} else if err != nil {
 				return nil, fmt.Errorf("replaySst %q: error scanning data block: %w", fpath, err)
 			}
-			if e.seq > lastSeq {
-				lastSeq = e.seq
-			}
+			lastSeq = max(lastSeq, e.seq)
+			keyHashes = append(keyHashes, bloomHash(e.key))
 		}
 	}
 
@@ -1282,7 +1270,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 		capacity:    0, // unknown at replay time; not needed for read path
 		sizeBytes:   indexOffset,
 		index:       idx,
-		bloomFilter: bf,
+		bloomFilter: newBloomFilter(keyHashes),
 		crcTable:    crcTable,
 	}, nil
 }

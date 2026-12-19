@@ -44,7 +44,7 @@ func salvageSst(fpath string, crcTable *crc32.Table) (*sst, error) {
 	// Read block by block, so one bad block does not hide the rest. Without a
 	// usable index, read from the start as if the file were a single block.
 	var blocks index
-	if idx, _, _, err := readFooter(f); err == nil {
+	if idx, _, err := readFooter(f); err == nil {
 		blocks = *idx
 	} else if fi, err := f.Stat(); err == nil {
 		blocks = index{newBlock("", 0, uint64(fi.Size()), "")}
