@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // openTest opens an engine in dir with large limits, so nothing runs in the
@@ -90,4 +91,62 @@ func TestWal_WritesAfterTornTailSurviveNextRestart(t *testing.T) {
 			}
 		})
 	}
+}
+
+/* ====================================================================================
+	FLUSH
+==================================================================================== */
+
+// Memtables frozen before a crash are flushed after the restart, oldest first.
+func TestFlush_ResumesAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	for _, v := range []string{"v1", "v2", "v3"} { // two frozen memtables and the active one
+		mustPut(t, e, "k", v)
+		mustPut(t, e, "only-"+v, v)
+		e.mu.Lock()
+		if v != "v3" {
+			e.rotateLocked()
+		}
+		e.mu.Unlock()
+	}
+
+	e = openTest(t, dir)
+	waitQuiet(t, e, 5*time.Second)
+	if got := len(e.sstables.levels[0].sstList); got != 2 {
+		t.Errorf("L0 has %d SSTs after restart, want the 2 frozen memtables", got)
+	}
+	logs, _ := filepath.Glob(filepath.Join(dir, "wal", "*.log"))
+	if len(logs) != 1 {
+		t.Errorf("WALs left = %v, want only the active one", logs)
+	}
+	assertValue(t, e, "k", "v3")
+	for _, v := range []string{"v1", "v2", "v3"} {
+		assertValue(t, e, "only-"+v, v)
+	}
+}
+
+// A failed flush keeps the data readable and is retried by the next flush.
+func TestFlush_FailureIsRetried(t *testing.T) {
+	e := openTest(t, t.TempDir())
+	mustPut(t, e, "k", "v")
+	blocker := sstLevelDir(e.dir, 0)
+	if err := os.WriteFile(blocker, nil, 0644); err != nil { // level-0 cannot be created
+		t.Fatal(err)
+	}
+	if err := e.flush(); err == nil {
+		t.Fatal("flush succeeded with a blocked level directory")
+	}
+	assertValue(t, e, "k", "v")
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.flush(); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if len(e.immutables) != 0 || len(e.sstables.levels[0].sstList) != 1 {
+		t.Errorf("after retry: %d frozen memtables, %d SSTs; want 0 and 1", len(e.immutables), len(e.sstables.levels[0].sstList))
+	}
+	assertValue(t, e, "k", "v")
 }

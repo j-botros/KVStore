@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,6 +31,7 @@ type StorageEngine struct {
 	sstables   *sstables
 
 	mu         sync.RWMutex // guards active, immutables, nextSeq, nextFileNumber
+	flushMu    sync.Mutex   // serializes flushes, so SSTables reach L0 oldest first
 	compacting atomic.Bool  // serializes Compact; allows concurrent Flush calls
 
 	compactionRuns atomic.Uint64
@@ -116,7 +118,16 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 	}
 
 	// Existing data directory found — attempt recovery.
-	return rebuildEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor)
+	e, err := rebuildEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor)
+	if err != nil {
+		return nil, err
+	}
+
+	// Finish flushes that were pending when the process stopped.
+	if len(e.immutables) > 0 {
+		go func() { _ = e.flushImmutables() }()
+	}
+	return e, nil
 }
 
 // rebuildEngine recovers the state of the storage engine from existing SSTables and WAL files.
@@ -324,7 +335,8 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
-		go func() { _ = e.flush() }()
+		e.rotateLocked()
+		go func() { _ = e.flushImmutables() }()
 	}
 
 	return nil
@@ -359,7 +371,8 @@ func (e *StorageEngine) Delete(key string) error {
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
-		go func() { _ = e.flush() }()
+		e.rotateLocked()
+		go func() { _ = e.flushImmutables() }()
 	}
 
 	return nil
@@ -600,7 +613,14 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 	BACKGROUND METHODS
 ==================================================================================== */
 
-// flush moves the active memtable to immutables, writes it to an SSTable, and cleans up the WAL.
+// rotateLocked freezes the active memlog and starts a new one. Callers hold e.mu.
+func (e *StorageEngine) rotateLocked() {
+	e.immutables = append(e.immutables, e.active)
+	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
+	e.nextFileNumber++
+}
+
+// flush writes all in-memory data to SSTables. An empty memtable is a no-op.
 //
 // Parameters:
 //   - None
@@ -611,39 +631,56 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 // Errors:
 //   - Throws errors if the SSTable file write fails during flush.
 func (e *StorageEngine) flush() error {
-	// Step 1: Rotate active memlog to immutables under write lock
 	e.mu.Lock()
-	ml := e.active
-	e.immutables = append(e.immutables, ml)
-
-	fileNum := e.nextFileNumber
-	e.nextFileNumber++
-	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
-	e.nextFileNumber++
-	e.mu.Unlock()
-
-	// Step 2: Serialize the frozen memtable to disk (no lock held)
-	err := e.sstables.flush(fileNum, ml.memtable)
-	if err != nil {
-		log.Printf("flush error: failed to write SSTable for filenum %d: %v", fileNum, err)
-		return err
+	if e.active.memtable.numKeys > 0 {
+		e.rotateLocked()
 	}
+	e.mu.Unlock()
+	return e.flushImmutables()
+}
 
-	// Step 3: Remove the now-flushed memlog from immutables under write lock
-	e.mu.Lock()
-	for i, current := range e.immutables {
-		if current == ml {
-			e.immutables[i] = nil // prevent memory leak
-			e.immutables = append(e.immutables[:i], e.immutables[i+1:]...)
-			break
+// flushImmutables writes every frozen memtable to L0, oldest first. If one fails
+// it stays in memory and in its WAL, and the next flush tries it again.
+func (e *StorageEngine) flushImmutables() error {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	for {
+		e.mu.Lock()
+		if len(e.immutables) == 0 {
+			e.mu.Unlock()
+			return nil
+		}
+		ml := e.immutables[0]
+		fileNum := e.nextFileNumber
+		e.nextFileNumber++
+		e.mu.Unlock()
+
+		if err := e.flushMemlog(fileNum, ml); err != nil {
+			log.Printf("flush error: failed to write SSTable for filenum %d: %v", fileNum, err)
+			return err
 		}
 	}
+}
+
+// flushMemlog writes the oldest frozen memlog to an SSTable and drops its WAL.
+// Callers hold flushMu.
+func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
+	// Step 1: Serialize the frozen memtable to disk (no lock held)
+	if ml.memtable.numKeys > 0 {
+		if err := e.sstables.flush(fileNum, ml.memtable); err != nil {
+			return err
+		}
+	}
+
+	// Step 2: Drop the memlog now that the SSTable serves its data
+	e.mu.Lock()
+	e.immutables = slices.Delete(e.immutables, 0, 1)
 	e.mu.Unlock()
 
-	// Step 4: Delete the WAL file (no lock needed; file is private to this flush)
+	// Step 3: Delete the WAL file (no lock needed; nothing appends to it anymore)
 	_ = os.Remove(ml.wal.path())
 
-	// Step 5: Check if L0 is over capacity and trigger background compaction
+	// Step 4: Check if L0 is over capacity and trigger background compaction
 	e.sstables.mu.RLock()
 	shouldCompact := e.sstables.levels[0].sizeBytes >= e.sstables.levels[0].capacityBytes
 	var compactSrc *sst
