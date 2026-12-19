@@ -37,6 +37,9 @@ type StorageEngine struct {
 
 	compactQueued atomic.Bool // a goroutine is waiting to check the levels again
 
+	manifestMu sync.Mutex    // serializes manifest updates
+	flushedSeq atomic.Uint64 // highest seq written to an SSTable
+
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
 	keysTotal      atomic.Int64
@@ -186,6 +189,11 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		if err != nil {
 			return nil, fmt.Errorf("rebuildEngine: replayWal(%d): %w", logNum, err)
 		}
+		if ml.memtable.numKeys == 0 && logNum != logNums[len(logNums)-1] {
+			// Already flushed; the crash came just before the WAL was deleted.
+			_ = os.Remove(ml.wal.path())
+			continue
+		}
 		memlogs = append(memlogs, ml)
 	}
 
@@ -226,7 +234,7 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		immutables = make([]*memlog, 0)
 	}
 
-	return &StorageEngine{
+	e := &StorageEngine{
 		dir:         dir,
 		memCapacity: memCapacity,
 		sstCapacity: sstCapacity,
@@ -240,7 +248,9 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		sstables:   ssts,
 
 		// mu and compacting are ready to use with their zero values
-	}, nil
+	}
+	e.flushedSeq.Store(maxSstSeq)
+	return e, nil
 }
 
 // memlog represents a paired in-memory store (memtable) and its corresponding Write-Ahead Log (WAL).
@@ -676,17 +686,23 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 		}
 	}
 
-	// Step 2: Drop the memlog now that the SSTable serves its data
+	// Step 2: Record the SSTable. Until this succeeds the WAL must stay.
+	e.flushedSeq.Store(max(e.flushedSeq.Load(), ml.wal.lastSeq))
+	if err := e.saveManifest(); err != nil {
+		return err
+	}
+
+	// Step 3: Drop the memlog now that the SSTable serves its data
 	e.mu.Lock()
 	e.immutables = slices.Delete(e.immutables, 0, 1)
 	e.mu.Unlock()
 
-	// Step 3: Delete the WAL file (no lock needed; nothing appends to it anymore)
+	// Step 4: Delete the WAL file (no lock needed; nothing appends to it anymore)
 	_ = os.Remove(ml.wal.path())
 
 	e.flushRuns.Add(1)
 
-	// Step 4: Compact in the background if a level is now over capacity
+	// Step 5: Compact in the background if a level is now over capacity
 	go e.compactLevels()
 
 	return nil
@@ -866,7 +882,13 @@ func (e *StorageEngine) mergeDown(srcSst *sst) error {
 	src.close()
 	src = nil
 
-	// Step 4: Delete old SST files under per-SST exclusive lock
+	// Step 4: Record the new set of files. If that fails, keep the old files: the
+	// manifest on disk still lists them and not the new ones.
+	if err := e.saveManifest(); err != nil {
+		return err
+	}
+
+	// Step 5: Delete old SST files under per-SST exclusive lock
 	allOld := append([]*sst{srcSst}, overlapping...)
 	for _, s := range allOld {
 		s.mu.Lock()

@@ -240,3 +240,120 @@ func TestCompaction_CorruptInputFailsAndKeepsInputs(t *testing.T) {
 		})
 	}
 }
+
+/* ====================================================================================
+	CRASH SAFETY
+==================================================================================== */
+
+// snapshotDir copies an engine directory, as if the process died at this moment.
+func snapshotDir(t *testing.T, dir string) string {
+	t.Helper()
+	dst := t.TempDir()
+	if err := os.CopyFS(dst, os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
+	return dst
+}
+
+// A crash during a flush leaves a partial temp file, or a complete SSTable the
+// manifest does not list. Both are deleted, the data comes back from the WAL, and
+// the flush can run again.
+func TestCrash_DuringFlush(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	mustPut(t, e, "a", "flushed")
+	if err := e.flush(); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, e, "a", "wal")
+	if _, err := newSstFromMemtable(dir, 98, e.active.memtable, e.crcTable); err != nil { // written, not recorded
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(sstLevelDir(dir, 0), "99.sst"+tmpSuffix)
+	if err := os.WriteFile(tmp, []byte("partial"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	e = openTest(t, dir)
+	files, _ := filepath.Glob(filepath.Join(sstLevelDir(dir, 0), "*"))
+	if len(files) != 1 {
+		t.Errorf("level-0 after restart = %v, want only the recorded SSTable", files)
+	}
+	assertValue(t, e, "a", "wal")
+	if err := e.flush(); err != nil {
+		t.Fatal(err)
+	}
+	assertValue(t, openTest(t, dir), "a", "wal")
+}
+
+// A crash at either side of a compaction's manifest switch must leave one
+// consistent set of files. Deleted keys must stay deleted.
+func TestCrash_DuringCompaction(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	for _, k := range []string{"a", "b", "c"} {
+		mustPut(t, e, k, "old")
+	}
+	toL1(t, e)
+	if err := e.Delete("a"); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, e, "b", "new")
+	if err := e.flush(); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotDir(t, dir)
+	if err := e.compact(e.sstables.levels[0].sstList[0]); err != nil {
+		t.Fatal(err)
+	}
+	after := snapshotDir(t, dir)
+
+	// Both moments with the other one's files lying around, as a crash between
+	// writing, switching and deleting would leave them.
+	copyMissing := func(from, to string) {
+		for _, f := range []string{"level-0", "level-1"} {
+			src, _ := filepath.Glob(filepath.Join(from, "sstables", f, "*.sst"))
+			for _, p := range src {
+				dst := filepath.Join(to, "sstables", f, filepath.Base(p))
+				if _, err := os.Stat(dst); err == nil {
+					continue
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(dst, data, 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	crashBefore, crashAfter := snapshotDir(t, before), snapshotDir(t, after)
+	copyMissing(after, crashBefore)
+	copyMissing(before, crashAfter)
+
+	for name, d := range map[string]string{"before switch": crashBefore, "after switch": crashAfter} {
+		t.Run(name, func(t *testing.T) {
+			e := openTest(t, d)
+			assertAbsent(t, e, "a")
+			assertValue(t, e, "b", "new")
+			assertValue(t, e, "c", "old")
+		})
+	}
+}
+
+// The sequence number must not go backwards when compaction prunes the tombstone
+// that carried the highest one.
+func TestManifest_SeqSurvivesPrunedTombstone(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	mustPut(t, e, "a", "1")
+	toL1(t, e)
+	if err := e.Delete("a"); err != nil {
+		t.Fatal(err)
+	}
+	toL1(t, e)
+	if got, want := openTest(t, dir).nextSeq, e.nextSeq; got != want {
+		t.Errorf("nextSeq after restart = %d, want %d", got, want)
+	}
+}

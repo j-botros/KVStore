@@ -351,11 +351,9 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 		return nil, err
 	}
 
-	sstFile, err := os.OpenFile(
-		filename,
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY,
-		0644,
-	)
+	// Write to a temp file, so a crash cannot leave a partial SSTable
+	tmpname := filename + tmpSuffix
+	sstFile, err := os.Create(tmpname)
 	if err != nil {
 		return nil, err
 	}
@@ -470,13 +468,18 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 	// Write entire SSTable to disk in one call, then sync once
 	if _, err := sstFile.Write(fileBuffer.Bytes()); err != nil {
 		sstFile.Close()
-		os.Remove(filename)
+		os.Remove(tmpname)
 		return nil, err
 	}
 
 	if err := sstFile.Sync(); err != nil {
 		sstFile.Close()
-		os.Remove(filename)
+		os.Remove(tmpname)
+		return nil, err
+	}
+
+	if err := commitFile(filename); err != nil {
+		os.Remove(tmpname)
 		return nil, err
 	}
 
@@ -580,7 +583,7 @@ func newCompactionWriter(s *sst) (*compactionWriter, error) {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	f, err := os.Create(filename + tmpSuffix)
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +716,10 @@ func (cw *compactionWriter) finalize() error {
 	if err := cw.outFile.Sync(); err != nil {
 		return err
 	}
-	return cw.outFile.Close()
+	if err := cw.outFile.Close(); err != nil {
+		return err
+	}
+	return commitFile(cw.filename)
 }
 
 // abort cancels the compaction process, closes the file, and deletes the incomplete file.
@@ -728,7 +734,7 @@ func (cw *compactionWriter) finalize() error {
 //   - None
 func (cw *compactionWriter) abort() {
 	cw.outFile.Close()
-	os.Remove(cw.filename)
+	os.Remove(cw.filename + tmpSuffix)
 }
 
 /* ====================================================================================
@@ -1282,6 +1288,19 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc32.Table) (ssts *sstables, maxSeq uint64, maxFilenum uint64, err error) {
 	ssts = newSstables(dir, l0Capacity, growthFactor, crcTable)
 
+	// The manifest, if there is one, decides which files count.
+	m, err := readManifest(dir)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+	}
+	listed := map[manifestFile]bool{}
+	if m != nil {
+		maxSeq = m.FlushedSeq
+		for _, f := range m.Files {
+			listed[f] = true
+		}
+	}
+
 	// Determine max level by scanning data/sstables/
 	entries, err := os.ReadDir(filepath.Join(dir, "sstables"))
 	maxLvl := -1
@@ -1320,11 +1339,26 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 		lvlObj := ssts.levels[lvl]
 
 		for _, de := range lvlEntries {
+			fpath := filepath.Join(lvlDir, de.Name())
+			if !de.IsDir() && filepath.Ext(de.Name()) == tmpSuffix {
+				_ = os.Remove(fpath) // an interrupted flush or compaction
+				continue
+			}
 			if de.IsDir() || filepath.Ext(de.Name()) != ".sst" {
 				continue
 			}
+			if m != nil {
+				filenum, err := strconv.ParseUint(strings.TrimSuffix(de.Name(), ".sst"), 10, 64)
+				f := manifestFile{Level: lvl, Filenum: filenum}
+				if err != nil || !listed[f] {
+					// Written by a flush or compaction that never took effect, or
+					// replaced by one that did.
+					_ = os.Remove(fpath)
+					continue
+				}
+				delete(listed, f)
+			}
 
-			fpath := filepath.Join(lvlDir, de.Name())
 			s, err := replaySst(fpath, crcTable)
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
@@ -1346,6 +1380,10 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 		} else {
 			lvlObj.sortByStartKey()
 		}
+	}
+
+	if len(listed) > 0 {
+		return nil, 0, 0, fmt.Errorf("rebuildSstables: %w: SSTables listed in the manifest are missing: %v", ErrBadFile, listed)
 	}
 
 	return ssts, maxSeq, maxFilenum, nil

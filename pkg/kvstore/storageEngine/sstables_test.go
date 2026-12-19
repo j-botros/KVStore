@@ -1155,7 +1155,7 @@ func TestCompactionWriter_Abort_CleansFile(t *testing.T) {
 
 	// Write some data so a file definitely exists
 	cw.writeEntry(&entry{key: "x", value: []byte("y"), seq: 1})
-	filename := cw.filename
+	filename := cw.filename + tmpSuffix // renamed to its final name by finalize
 
 	// Verify file exists before abort
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
