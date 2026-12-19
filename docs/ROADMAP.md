@@ -35,7 +35,7 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 5. Routing errors and failover — `feature/5-routing-failover`
 - [x] 5.1 Errors map to 404, 503 and 504 (B-8, B-I14)
-- [ ] 5.2 Remote reads fail over to another replica
+- [x] 5.2 Remote reads fail over to another replica
 - [ ] 5.3 Forwarded requests have a hop limit
 - [ ] 5.4 Connections to a restarted or frozen peer recover quickly
 

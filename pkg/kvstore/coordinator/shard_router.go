@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"fmt"
+	"slices"
 	"sync/atomic"
 )
 
@@ -57,9 +58,10 @@ func NewShardRouter(configs []ShardNodeConfig) *ShardRouter {
 	return &ShardRouter{shards: shards}
 }
 
-// RouteRead returns a node from the owning shard using atomic round-robin,
-// distributing reads pseudo-fairly across the leader and all followers.
-func (r *ShardRouter) RouteRead(key string) (NodeClient, error) {
+// RouteRead returns the nodes of the owning shard in the order to try them. Atomic
+// round-robin picks the first, distributing reads pseudo-fairly across the leader
+// and all followers. The result is never empty without an error.
+func (r *ShardRouter) RouteRead(key string) ([]NodeClient, error) {
 	s := r.findShard(key)
 	if s == nil {
 		return nil, fmt.Errorf("no remote shard found for key %q", key)
@@ -67,8 +69,8 @@ func (r *ShardRouter) RouteRead(key string) (NodeClient, error) {
 	if len(s.allNodes) == 0 {
 		return nil, fmt.Errorf("shard for key %q has no available nodes", key)
 	}
-	idx := s.readIdx.Add(1) - 1
-	return s.allNodes[idx%uint64(len(s.allNodes))], nil
+	first := int((s.readIdx.Add(1) - 1) % uint64(len(s.allNodes)))
+	return slices.Concat(s.allNodes[first:], s.allNodes[:first]), nil
 }
 
 // RouteWrite returns the leader of the owning shard.

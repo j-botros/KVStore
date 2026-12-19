@@ -47,21 +47,48 @@ func (c *Coordinator) Shard(id string) (*Shard, error) {
 // (leader or follower) and otherwise from a node of the owning shard.
 func (c *Coordinator) Get(ctx context.Context, key string) ([]byte, error) {
 	if s := c.shardFor(key); s != nil {
-		return s.Get(key)
+		value, err := s.Get(key)
+		if errors.Is(err, ErrRecovering) && s.leaderClient != nil {
+			return readRemote(ctx, []NodeClient{s.leaderClient}, key)
+		}
+		return value, err
 	}
 
-	peer, err := c.router.RouteRead(key)
+	nodes, err := c.router.RouteRead(key)
 	if err != nil {
 		return nil, err
 	}
-	value, found, err := peer.ForwardGet(ctx, key)
-	if err != nil {
-		return nil, err
+	return readRemote(ctx, nodes, key)
+}
+
+// readRemote reads a key from the first node that answers. Each attempt gets an
+// equal share of the time left, so a node that hangs does not use up all of it.
+func readRemote(ctx context.Context, nodes []NodeClient, key string) ([]byte, error) {
+	var firstErr error
+	for i, node := range nodes {
+		value, found, err := readFromNode(ctx, node, key, len(nodes)-i)
+		if err == nil && !found {
+			return nil, ErrNotFound
+		} else if err == nil {
+			return value, nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if ctx.Err() != nil {
+			break // the client gave up or its time is over
+		}
 	}
-	if !found {
-		return nil, ErrNotFound
+	return nil, firstErr
+}
+
+func readFromNode(ctx context.Context, node NodeClient, key string, attemptsLeft int) ([]byte, bool, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(attemptsLeft))
+		defer cancel()
 	}
-	return value, nil
+	return node.ForwardGet(ctx, key)
 }
 
 // Put writes a key-value pair through the leader of the key's shard.
