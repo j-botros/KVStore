@@ -16,8 +16,13 @@ import (
 
 // NodeClientAdapter wraps the generated KVStoreClient and satisfies
 // coordinator.NodeClient, keeping the grpc package out of the coordinator layer.
+//
+// Replication and recovery RPCs act on one shard, so an adapter used for them
+// must be bound to a shard with ForShard. Forwarding RPCs need no shard: the
+// receiver finds it from the key.
 type NodeClientAdapter struct {
-	client KVStoreClient
+	client  KVStoreClient
+	shardID string
 }
 
 var _ coordinator.NodeClient = (*NodeClientAdapter)(nil)
@@ -29,6 +34,11 @@ func NewNodeClientAdapter(addr string) (*NodeClientAdapter, error) {
 		return nil, err
 	}
 	return &NodeClientAdapter{client: NewKVStoreClient(conn)}, nil
+}
+
+// ForShard returns an adapter for one shard that shares this one's connection.
+func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
+	return &NodeClientAdapter{client: a.client, shardID: shardID}
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
@@ -68,7 +78,7 @@ func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error
 }
 
 func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinator.LogEntry) error {
-	resp, err := a.client.ReplicateEntry(ctx, &ReplicateEntryRequest{
+	resp, err := a.client.ReplicateEntry(withShardID(ctx, a.shardID), &ReplicateEntryRequest{
 		Entry: &LogEntry{
 			SeqNum:    entry.SeqNum,
 			Operation: entry.Operation,
@@ -86,7 +96,7 @@ func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinato
 }
 
 func (a *NodeClientAdapter) GetSeqNum(ctx context.Context) (uint64, error) {
-	resp, err := a.client.GetSeqNum(ctx, &GetSeqNumRequest{})
+	resp, err := a.client.GetSeqNum(withShardID(ctx, a.shardID), &GetSeqNumRequest{})
 	if err != nil {
 		return 0, err
 	}
@@ -98,7 +108,7 @@ func (a *NodeClientAdapter) ReplaySnapshot(
 	recoveringSeqNum uint64,
 	onChunk func(donorSeqNum uint64, entries []coordinator.LogEntry, isLast bool) error,
 ) error {
-	stream, err := a.client.Replay(ctx, &ReplayRequest{RecoveringSeqNum: recoveringSeqNum})
+	stream, err := a.client.Replay(withShardID(ctx, a.shardID), &ReplayRequest{RecoveringSeqNum: recoveringSeqNum})
 	if err != nil {
 		return err
 	}

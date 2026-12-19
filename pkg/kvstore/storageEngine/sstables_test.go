@@ -24,7 +24,7 @@ func TestNewSst_Metadata(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestNewSst_IndexBuilt(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestNewSst_BloomFilter(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestNewSst_FileCreated(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	if _, err := newSstFromMemtable(7, m, crcTab); err != nil {
+	if _, err := newSstFromMemtable("data", 7, m, crcTab); err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func TestNewSst_RoundTrip(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestNewSst_RoundTrip_Tombstone(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -207,7 +207,7 @@ func TestNewSst_MultiBlock(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -247,7 +247,7 @@ func TestNewSst_FooterRoundTrip(t *testing.T) {
 	}
 	m := newTestMemtable(t, entries)
 
-	s, err := newSstFromMemtable(1, m, crcTab)
+	s, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSst: %v", err)
 	}
@@ -609,7 +609,7 @@ func TestReplaySst_RoundTrip(t *testing.T) {
 		{key: "cherry", value: []byte("dark-red"), seq: 3},
 	}
 	m := newTestMemtable(t, entries)
-	s, err := newSstFromMemtable(7, m, crcTab)
+	s, err := newSstFromMemtable("data", 7, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSstFromMemtable: %v", err)
 	}
@@ -655,7 +655,7 @@ func TestReplaySst_KeysSearchable(t *testing.T) {
 		{key: "fox", value: []byte("quick"), seq: 4},
 	}
 	m := newTestMemtable(t, entries)
-	_, err := newSstFromMemtable(1, m, crcTab)
+	_, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSstFromMemtable: %v", err)
 	}
@@ -687,7 +687,7 @@ func TestReplaySst_SingleEntry(t *testing.T) {
 		{key: "only", value: []byte("one"), seq: 42},
 	}
 	m := newTestMemtable(t, entries)
-	_, err := newSstFromMemtable(1, m, crcTab)
+	_, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSstFromMemtable: %v", err)
 	}
@@ -720,7 +720,7 @@ func TestReplaySst_TombstoneEntry(t *testing.T) {
 		{key: "dead", value: []byte{}, seq: 9, tombstone: true},
 	}
 	m := newTestMemtable(t, entries)
-	_, err := newSstFromMemtable(1, m, crcTab)
+	_, err := newSstFromMemtable("data", 1, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSstFromMemtable: %v", err)
 	}
@@ -968,7 +968,7 @@ func TestCompact_NoOverlap(t *testing.T) {
 	defer src.close()
 
 	// Target SST — large capacity so all entries fit
-	newSst := newSst(200, 1, crcTab, defaultSstCapacity)
+	newSst := newSst("data", 200, 1, crcTab, defaultSstCapacity)
 
 	err = newSst.compact(src, false)
 	if err != ErrCompactionDone {
@@ -1012,7 +1012,7 @@ func TestCompact_WithOverlap_UpdateAndNewKeys(t *testing.T) {
 	}
 	defer src.close()
 
-	newSst := newSst(200, 1, crcTab, defaultSstCapacity)
+	newSst := newSst("data", 200, 1, crcTab, defaultSstCapacity)
 
 	err = newSst.compact(src, false)
 	if err != ErrCompactionDone {
@@ -1056,7 +1056,7 @@ func TestCompact_CapacitySplit(t *testing.T) {
 	defer src.close()
 
 	// Determine exactly how many bytes 2 entries take up
-	cw, _ := newCompactionWriter(newSst(900, 1, crcTab, defaultSstCapacity))
+	cw, _ := newCompactionWriter(newSst("data", 900, 1, crcTab, defaultSstCapacity))
 	cw.writeEntry(&entry{key: "k1", value: []byte("v1"), seq: 1})
 	cw.writeEntry(&entry{key: "k2", value: []byte("v2"), seq: 2})
 	twoEntrySize := uint64(cw.currentBlockBuf.Len())
@@ -1064,7 +1064,7 @@ func TestCompact_CapacitySplit(t *testing.T) {
 	os.Remove(cw.filename)
 
 	// SST 1: Should fill up after 2 entries
-	sst1 := newSst(200, 1, crcTab, twoEntrySize)
+	sst1 := newSst("data", 200, 1, crcTab, twoEntrySize)
 
 	err = sst1.compact(src, false)
 	if err != ErrCompactionFull {
@@ -1072,7 +1072,7 @@ func TestCompact_CapacitySplit(t *testing.T) {
 	}
 
 	// SST 2: Should pick up the remaining 3 entries
-	sst2 := newSst(201, 1, crcTab, defaultSstCapacity)
+	sst2 := newSst("data", 201, 1, crcTab, defaultSstCapacity)
 
 	err = sst2.compact(src, false)
 	if err != ErrCompactionDone {
@@ -1118,7 +1118,7 @@ func TestCompact_TombstonePruning(t *testing.T) {
 	}
 	defer src.close()
 
-	newSst := newSst(200, 1, crcTab, defaultSstCapacity)
+	newSst := newSst("data", 200, 1, crcTab, defaultSstCapacity)
 
 	// isLastLevel = true
 	err = newSst.compact(src, true)
@@ -1147,7 +1147,7 @@ func TestCompactionWriter_Abort_CleansFile(t *testing.T) {
 	setupTestDir(t)
 	crcTab := crc32.MakeTable(crc32.Castagnoli)
 
-	s := newSst(300, 1, crcTab, defaultSstCapacity)
+	s := newSst("data", 300, 1, crcTab, defaultSstCapacity)
 	cw, err := newCompactionWriter(s)
 	if err != nil {
 		t.Fatalf("newCompactionWriter: %v", err)
@@ -1224,7 +1224,7 @@ func TestSstables_Flush_AddsToL0(t *testing.T) {
 	setupTestDir(t)
 	crcTab := crc32.MakeTable(crc32.Castagnoli)
 
-	ss := newSstables(4096, 10, crcTab)
+	ss := newSstables("data", 4096, 10, crcTab)
 
 	entries := []testEntry{
 		{key: "foo", value: []byte("bar"), seq: 2},
@@ -1290,7 +1290,7 @@ func TestCompact_OverlapMultipleSSTs(t *testing.T) {
 	}
 	defer src.close()
 
-	newSst := newSst(200, 1, crcTab, defaultSstCapacity)
+	newSst := newSst("data", 200, 1, crcTab, defaultSstCapacity)
 	err = newSst.compact(src, false)
 	if err != ErrCompactionDone {
 		t.Fatalf("compact returned %v, want ErrCompactionDone", err)
@@ -1326,7 +1326,7 @@ func TestRebuildSstables_NoDataDir(t *testing.T) {
 	setupTestDir(t)
 	crcTab := crc32.MakeTable(crc32.Castagnoli)
 
-	ssts, maxSeq, maxFilenum, err := rebuildSstables(4096, 10, crcTab)
+	ssts, maxSeq, maxFilenum, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1354,7 +1354,7 @@ func TestRebuildSstables_EmptyLevel0Dir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ssts, maxSeq, maxFilenum, err := rebuildSstables(4096, 10, crcTab)
+	ssts, maxSeq, maxFilenum, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1380,12 +1380,12 @@ func TestRebuildSstables_SingleSstL0(t *testing.T) {
 		{key: "dog", value: []byte("bark"), seq: 7},
 	}
 	m := newTestMemtable(t, entries)
-	_, err := newSstFromMemtable(7, m, crcTab)
+	_, err := newSstFromMemtable("data", 7, m, crcTab)
 	if err != nil {
 		t.Fatalf("newSstFromMemtable: %v", err)
 	}
 
-	ssts, maxSeq, maxFilenum, err := rebuildSstables(4096, 10, crcTab)
+	ssts, maxSeq, maxFilenum, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1428,7 +1428,7 @@ func TestRebuildSstables_MultipleSstsL0(t *testing.T) {
 	writeSyntheticSST(t, 0, 1, []testEntry{{key: "a", value: []byte("3"), seq: 1}, {key: "e", value: []byte("4"), seq: 2}}, crcTab)
 	writeSyntheticSST(t, 0, 2, []testEntry{{key: "f", value: []byte("5"), seq: 5}, {key: "l", value: []byte("6"), seq: 6}}, crcTab)
 
-	ssts, maxSeq, maxFilenum, err := rebuildSstables(4096, 10, crcTab)
+	ssts, maxSeq, maxFilenum, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1472,7 +1472,7 @@ func TestRebuildSstables_MultipleLevel(t *testing.T) {
 	writeSyntheticSST(t, 0, 1, []testEntry{{key: "a", value: []byte("v"), seq: 1}}, crcTab)
 	writeSyntheticSST(t, 1, 2, []testEntry{{key: "z", value: []byte("v"), seq: 2}}, crcTab)
 
-	ssts, maxSeq, maxFilenum, err := rebuildSstables(l0Cap, growthFactor, crcTab)
+	ssts, maxSeq, maxFilenum, err := rebuildSstables("data", l0Cap, growthFactor, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1512,7 +1512,7 @@ func TestRebuildSstables_MaxSeqAndFilenumTracking(t *testing.T) {
 	writeSyntheticSST(t, 0, 5, []testEntry{{key: "g", value: []byte("v"), seq: 99}}, crcTab)
 	writeSyntheticSST(t, 0, 8, []testEntry{{key: "n", value: []byte("v"), seq: 7}}, crcTab)
 
-	_, maxSeq, maxFilenum, err := rebuildSstables(4096, 10, crcTab)
+	_, maxSeq, maxFilenum, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1540,7 +1540,7 @@ func TestRebuildSstables_NonSstFilesIgnored(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ssts, _, _, err := rebuildSstables(4096, 10, crcTab)
+	ssts, _, _, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}
@@ -1571,7 +1571,7 @@ func TestRebuildSstables_CorruptSst(t *testing.T) {
 	}
 	f.Close()
 
-	_, _, _, err = rebuildSstables(4096, 10, crcTab)
+	_, _, _, err = rebuildSstables("data", 4096, 10, crcTab)
 	if err == nil {
 		t.Fatal("expected error for corrupt SST, got nil")
 	}
@@ -1597,14 +1597,14 @@ func TestRebuildSstables_RoundTrip_Reads(t *testing.T) {
 	}
 	mA := newTestMemtable(t, entriesA)
 	mB := newTestMemtable(t, entriesB)
-	if _, err := newSstFromMemtable(1, mA, crcTab); err != nil {
+	if _, err := newSstFromMemtable("data", 1, mA, crcTab); err != nil {
 		t.Fatalf("newSstFromMemtable A: %v", err)
 	}
-	if _, err := newSstFromMemtable(2, mB, crcTab); err != nil {
+	if _, err := newSstFromMemtable("data", 2, mB, crcTab); err != nil {
 		t.Fatalf("newSstFromMemtable B: %v", err)
 	}
 
-	ssts, _, _, err := rebuildSstables(4096, 10, crcTab)
+	ssts, _, _, err := rebuildSstables("data", 4096, 10, crcTab)
 	if err != nil {
 		t.Fatalf("rebuildSstables: %v", err)
 	}

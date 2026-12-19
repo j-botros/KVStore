@@ -13,7 +13,7 @@ func TestNewWal(t *testing.T) {
 	logNumber := uint64(5)
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
 
-	w := newWal(logNumber, crcTable)
+	w := newWal("data", logNumber, crcTable)
 
 	if w.logNumber != 5 {
 		t.Errorf("logNumber = %d, want 5", w.logNumber)
@@ -31,7 +31,7 @@ func TestWriteLog_BasicWrite(t *testing.T) {
 	os.MkdirAll("data/wal", 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	w := newWal(1, crcTable)
+	w := newWal("data", 1, crcTable)
 	key := "hello"
 	val := []byte("world")
 	tombstone := false
@@ -55,7 +55,7 @@ func TestWriteLog_VerifyFormat(t *testing.T) {
 	os.MkdirAll("data/wal", 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	w := newWal(1, crcTable)
+	w := newWal("data", 1, crcTable)
 
 	key := "key1"
 	val := []byte("val1")
@@ -126,7 +126,7 @@ func TestWriteLog_Tombstone(t *testing.T) {
 	os.MkdirAll("data/wal", 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	w := newWal(1, crcTable)
+	w := newWal("data", 1, crcTable)
 
 	key := "delkey"
 	val := []byte{}
@@ -161,7 +161,7 @@ func TestWriteLog_MultipleEntries(t *testing.T) {
 	os.MkdirAll("data/wal", 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	w := newWal(1, crcTable)
+	w := newWal("data", 1, crcTable)
 
 	entries := []struct {
 		key   string
@@ -234,7 +234,7 @@ func TestWriteLog_UpdatesLastSeq(t *testing.T) {
 	os.MkdirAll("data/wal", 0755)
 
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
-	w := newWal(1, crcTable)
+	w := newWal("data", 1, crcTable)
 
 	key1 := "k"
 	val1 := []byte("v")
@@ -273,7 +273,7 @@ func writeWalEntries(t *testing.T, logNumber uint64, entries []struct {
 	seq       uint64
 }, crcTable *crc32.Table) {
 	t.Helper()
-	w := newWal(logNumber, crcTable)
+	w := newWal("data", logNumber, crcTable)
 	for _, e := range entries {
 		if err := w.writeLog(e.key, e.value, e.tombstone, e.seq); err != nil {
 			t.Fatalf("writeLog(%q): %v", e.key, err)
@@ -290,7 +290,7 @@ func TestReplayWal_LogNumNotFound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ml, err := replayWal(999, 0, crcTab)
+	ml, err := replayWal("data", 999, 0, crcTab)
 	if err == nil {
 		t.Fatal("expected error for non-existent logNumber, got nil")
 	}
@@ -308,7 +308,7 @@ func TestReplayWal_FileNotFound(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ml, err := replayWal(99, 0, crcTab)
+	ml, err := replayWal("data", 99, 0, crcTab)
 	if err == nil {
 		t.Fatal("expected error for missing file, got nil")
 	}
@@ -333,7 +333,7 @@ func TestReplayWal_EmptyWal(t *testing.T) {
 	}
 	f.Close()
 
-	ml, err := replayWal(1, 0, crcTab)
+	ml, err := replayWal("data", 1, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestReplayWal_SingleEntry_Replayed(t *testing.T) {
 		{"cat", []byte("meow"), false, 5},
 	}, crcTab)
 
-	ml, err := replayWal(1, 0, crcTab)
+	ml, err := replayWal("data", 1, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestReplayWal_TombstoneEntry(t *testing.T) {
 		{"dead", []byte{}, true, 3},
 	}, crcTab)
 
-	ml, err := replayWal(1, 0, crcTab)
+	ml, err := replayWal("data", 1, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -439,7 +439,7 @@ func TestReplayWal_AllEntriesFiltered(t *testing.T) {
 	}, crcTab)
 
 	// maxSeqFromSsts is higher than all entries
-	ml, err := replayWal(1, 5, crcTab)
+	ml, err := replayWal("data", 1, 5, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -474,7 +474,7 @@ func TestReplayWal_PartialFilter(t *testing.T) {
 		{"k3", []byte("v3"), false, 10}, // seq 10 > 5: replayed
 	}, crcTab)
 
-	ml, err := replayWal(1, 5, crcTab)
+	ml, err := replayWal("data", 1, 5, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -515,7 +515,7 @@ func TestReplayWal_LogNumberPreserved(t *testing.T) {
 		{"k", []byte("v"), false, 1},
 	}, crcTab)
 
-	ml, err := replayWal(42, 0, crcTab)
+	ml, err := replayWal("data", 42, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -554,7 +554,7 @@ func TestReplayWal_CorruptTailEntry(t *testing.T) {
 	}
 	f.Close()
 
-	ml, err := replayWal(1, 0, crcTab)
+	ml, err := replayWal("data", 1, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -588,11 +588,11 @@ func TestReplayWal_RoundTrip(t *testing.T) {
 	}{
 		{"a", []byte("va"), false, 1},
 		{"b", []byte("vb"), false, 2},
-		{"c", []byte{}, true, 3},  // tombstone
+		{"c", []byte{}, true, 3}, // tombstone
 		{"d", []byte("vd"), false, 4},
 	}, crcTab)
 
-	ml, err := replayWal(1, 0, crcTab)
+	ml, err := replayWal("data", 1, 0, crcTab)
 	if err != nil {
 		t.Fatalf("replayWal: %v", err)
 	}
@@ -608,7 +608,7 @@ func TestReplayWal_RoundTrip(t *testing.T) {
 	}{
 		{"a", "va", false},
 		{"b", "vb", false},
-		{"c", "", true},  // tombstoned
+		{"c", "", true}, // tombstoned
 		{"d", "vd", false},
 	}
 	for _, tc := range cases {

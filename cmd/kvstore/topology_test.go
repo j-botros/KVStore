@@ -145,142 +145,114 @@ func disjointClusterConfig() config {
 	}
 }
 
-func inRange(key, min, max string) bool {
-	return (min == "" || key >= min) && (max == "" || key < max)
-}
-
-// shardFor returns the shard in cfg that owns key.
-func shardFor(cfg config, key string) shardConfig {
-	for _, s := range cfg.Cluster.Shards {
-		if inRange(key, s.StartKey, s.EndKey) {
-			return s
-		}
+func shardIDs[T any](shards []T, id func(T) string) []string {
+	var ids []string
+	for _, s := range shards {
+		ids = append(ids, id(s))
 	}
-	return shardConfig{}
+	return ids
 }
-
-// routable reports whether a node with topology topo can serve key, either
-// locally or through one of its remote shards.
-func routable(topo topology, key string) bool {
-	if inRange(key, topo.minKey, topo.maxKey) {
-		return true
-	}
-	for _, s := range topo.remoteShards {
-		if inRange(key, s.StartKey, s.EndKey) {
-			return true
-		}
-	}
-	return false
-}
-
-// boundaryKeys are keys at, just below, and just above each shard boundary.
-var boundaryKeys = []string{"", "A", "H", "Hz", "Hzzz", "I", "I0", "Ia", "P", "Pzzz", "Q", "Q0", "Qa", "z", "\xff"}
 
 func TestResolveTopology_DisjointShards(t *testing.T) {
 	cfg := disjointClusterConfig()
 	tests := []struct {
-		node           string
-		minKey, maxKey string
-		isLeader       bool
-		leaderID       string
-		followerIDs    []string
-		remoteShardIDs []string
+		node          string
+		local, remote string
+		isLeader      bool
 	}{
-		{"a", "", "M", true, "", []string{"b"}, []string{"s2"}},
-		{"b", "", "M", false, "a", nil, []string{"s2"}},
-		{"c", "M", "", true, "", []string{"d"}, []string{"s1"}},
-		{"d", "M", "", false, "c", nil, []string{"s1"}},
+		{"a", "s1", "s2", true},
+		{"b", "s1", "s2", false},
+		{"c", "s2", "s1", true},
+		{"d", "s2", "s1", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.node, func(t *testing.T) {
 			topo := resolveTopology(cfg, tc.node)
-			if topo.minKey != tc.minKey || topo.maxKey != tc.maxKey {
-				t.Errorf("range = [%q,%q), want [%q,%q)", topo.minKey, topo.maxKey, tc.minKey, tc.maxKey)
+			if len(topo.local) != 1 || topo.local[0].Id != tc.local || topo.local[0].isLeader != tc.isLeader {
+				t.Errorf("local = %+v, want only %s with isLeader=%v", topo.local, tc.local, tc.isLeader)
 			}
-			if topo.isLeader != tc.isLeader {
-				t.Errorf("isLeader = %v, want %v", topo.isLeader, tc.isLeader)
+			if len(topo.remote) != 1 || topo.remote[0].Id != tc.remote {
+				t.Errorf("remote = %+v, want only %s", topo.remote, tc.remote)
 			}
-			if topo.leaderID != tc.leaderID {
-				t.Errorf("leaderID = %q, want %q", topo.leaderID, tc.leaderID)
+		})
+	}
+}
+
+// Every node of the repo layout replicates every shard, and leads exactly the
+// shard the config says it leads.
+func TestResolveTopology_RepoLayout(t *testing.T) {
+	cfg := repoClusterConfig()
+	for _, node := range cfg.Cluster.Nodes {
+		t.Run(node.Id, func(t *testing.T) {
+			topo := resolveTopology(cfg, node.Id)
+			got := shardIDs(topo.local, func(s localShard) string { return s.Id })
+			if want := []string{"shard-1", "shard-2", "shard-3"}; !slices.Equal(got, want) {
+				t.Errorf("BUG B-6 (node does not hold every shard it belongs to): local = %v, want %v", got, want)
 			}
-			if !slices.Equal(topo.followerIDs, tc.followerIDs) {
-				t.Errorf("followerIDs = %v, want %v", topo.followerIDs, tc.followerIDs)
+			if len(topo.remote) != 0 {
+				t.Errorf("remote = %+v, want none", topo.remote)
 			}
-			var gotRemote []string
-			for _, s := range topo.remoteShards {
-				gotRemote = append(gotRemote, s.Id)
-			}
-			if !slices.Equal(gotRemote, tc.remoteShardIDs) {
-				t.Errorf("remoteShards = %v, want %v", gotRemote, tc.remoteShardIDs)
-			}
-			for _, k := range boundaryKeys {
-				if !routable(topo, k) {
-					t.Errorf("key %q is neither local nor routed", k)
+			for _, s := range topo.local {
+				if want := s.Leader == node.Id; s.isLeader != want {
+					t.Errorf("BUG B-6 (wrong role): %s isLeader = %v, want %v", s.Id, s.isLeader, want)
 				}
 			}
 		})
 	}
 }
 
-// Each node must be able to serve every key of the repo layout: either it is a
-// member of the owning shard (local) or it routes to that shard.
-func TestResolveTopology_RepoLayout_EveryKeyRoutable(t *testing.T) {
-	cfg := repoClusterConfig()
-	for _, node := range []string{"kvstore-0", "kvstore-1", "kvstore-2"} {
-		t.Run(node, func(t *testing.T) {
-			topo := resolveTopology(cfg, node)
-			var unroutable []string
-			for _, k := range boundaryKeys {
-				if !routable(topo, k) {
-					unroutable = append(unroutable, k+"("+shardFor(cfg, k).Id+")")
-				}
+// A node outside every shard still routes to all of them.
+func TestResolveTopology_NodeWithoutShards(t *testing.T) {
+	topo := resolveTopology(disjointClusterConfig(), "router-only")
+	if len(topo.local) != 0 || len(topo.remote) != 2 {
+		t.Errorf("local = %+v, remote = %+v; want none and both shards", topo.local, topo.remote)
+	}
+}
+
+/* ====================================================================================
+	validateCluster
+==================================================================================== */
+
+func TestValidateCluster(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*clusterConfig)
+		wantErr string // "" = valid
+	}{
+		{"repo layout", func(*clusterConfig) {}, ""},
+		{"shards in any order", func(c *clusterConfig) { slices.Reverse(c.Shards) }, ""},
+		{"unknown leader", func(c *clusterConfig) { c.Shards[0].Leader = "x" }, "unknown node"},
+		{"unknown follower", func(c *clusterConfig) { c.Shards[0].Followers[0] = "x" }, "unknown node"},
+		{"leader also follows", func(c *clusterConfig) { c.Shards[0].Followers[0] = "kvstore-0" }, "twice"},
+		{"duplicate shard", func(c *clusterConfig) { c.Shards[1].Id = "shard-1" }, "listed twice"},
+		{"duplicate node", func(c *clusterConfig) { c.Nodes[1].Id = "kvstore-0" }, "listed twice"},
+		{"node without address", func(c *clusterConfig) { c.Nodes[0].GrpcAddr = "" }, "grpc_addr"},
+		{"empty shard id", func(c *clusterConfig) { c.Shards[0].Id = "" }, "shard id"},
+		{"shard id escapes the data dir", func(c *clusterConfig) { c.Shards[0].Id = "../x" }, "shard id"},
+		{"gap", func(c *clusterConfig) { c.Shards[0].EndKey = "H" }, "starts at"},
+		{"overlap", func(c *clusterConfig) { c.Shards[0].EndKey = "J" }, "starts at"},
+		{"nothing below", func(c *clusterConfig) { c.Shards[0].StartKey = "A" }, "below"},
+		{"nothing above", func(c *clusterConfig) { c.Shards[2].EndKey = "Z" }, "from"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := repoClusterConfig().Cluster
+			tc.mutate(&c)
+			err := validateCluster(c)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("err = %v, want nil", err)
 			}
-			if len(unroutable) > 0 {
-				t.Errorf("BUG B-6 (node resolves to one key range although it belongs to every shard; router is empty): "+
-					"got local range [%q,%q) and %d remote shards, leaving keys %q unservable; want every key servable",
-					topo.minKey, topo.maxKey, len(topo.remoteShards), unroutable)
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want it to contain %q", err, tc.wantErr)
 			}
 		})
 	}
 }
 
-// A node that leads a shard must resolve as that shard's leader, owning its range.
-func TestResolveTopology_RepoLayout_LeaderRole(t *testing.T) {
+func TestBuildCoordinator_RejectsUnknownNodeID(t *testing.T) {
 	cfg := repoClusterConfig()
-	for _, s := range cfg.Cluster.Shards {
-		t.Run(s.Leader, func(t *testing.T) {
-			topo := resolveTopology(cfg, s.Leader)
-			if !topo.isLeader || topo.minKey != s.StartKey || topo.maxKey != s.EndKey {
-				t.Errorf("BUG B-6 (node resolves to the wrong shard/role when it is in several shards): "+
-					"got isLeader=%v range [%q,%q), want leader of %s range [%q,%q)",
-					topo.isLeader, topo.minKey, topo.maxKey, s.Id, s.StartKey, s.EndKey)
-			}
-		})
-	}
-}
-
-// When a node resolves as a follower, its leaderID must be the leader of the
-// shard whose range it resolved to (otherwise writes are proxied to a node
-// that does not own the key).
-func TestResolveTopology_RepoLayout_LeaderIDMatchesRange(t *testing.T) {
-	cfg := repoClusterConfig()
-	for _, node := range []string{"kvstore-0", "kvstore-1", "kvstore-2"} {
-		t.Run(node, func(t *testing.T) {
-			topo := resolveTopology(cfg, node)
-			if topo.isLeader {
-				return
-			}
-			var want string
-			for _, s := range cfg.Cluster.Shards {
-				if s.StartKey == topo.minKey && s.EndKey == topo.maxKey {
-					want = s.Leader
-				}
-			}
-			if topo.leaderID != want {
-				t.Errorf("BUG B-6 (node resolves to the wrong shard/role when it is in several shards): "+
-					"follower range [%q,%q): got leaderID %q, want %q",
-					topo.minKey, topo.maxKey, topo.leaderID, want)
-			}
-		})
+	cfg.Server = serverConfig{NodeId: "kvstore-9", DataDir: t.TempDir()}
+	if _, err := buildCoordinator(cfg); err == nil || !strings.Contains(err.Error(), "kvstore-9") {
+		t.Fatalf("err = %v, want it to name the unknown node", err)
 	}
 }

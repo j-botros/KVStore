@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 )
 
 /* ====================================================================================
@@ -35,14 +36,14 @@ import (
 ==================================================================================== */
 
 const (
-	bugB1  = "BUG B-1 (config struct fields are unexported, so yaml.v3 loads nothing and the binary refuses to start)"
-	bugB2  = "BUG B-2 (after a restart, compaction can move the newest L0 SST below older data, giving stale reads)"
-	bugB3  = "BUG B-3 (async replication can apply two writes to one key out of order on a follower)"
-	bugB4  = "BUG B-4 (follower seq nums never advance and are not persisted, so an empty leader never recovers)"
-	bugB5  = "BUG B-5 (recovery does not delete keys the donor has deleted)"
-	bugB6  = "BUG B-6 (each node gets one key range though it belongs to every shard; kvstore-2 gets the wrong role and the router is empty, so non-local keys fail)"
-	bugB7  = "BUG B-7 (deleting a missing key returns 200 and the key count goes negative)"
-	bugB8  = "BUG B-8 (unavailable-peer and timeout errors become HTTP 500)"
+	bugB1 = "BUG B-1 (config struct fields are unexported, so yaml.v3 loads nothing and the binary refuses to start)"
+	bugB2 = "BUG B-2 (after a restart, compaction can move the newest L0 SST below older data, giving stale reads)"
+	bugB3 = "BUG B-3 (async replication can apply two writes to one key out of order on a follower)"
+	bugB4 = "BUG B-4 (follower seq nums never advance and are not persisted, so an empty leader never recovers)"
+	bugB5 = "BUG B-5 (recovery does not delete keys the donor has deleted)"
+	bugB6 = "BUG B-6 (each node gets one key range though it belongs to every shard; kvstore-2 gets the wrong role and the router is empty, so non-local keys fail)"
+	bugB7 = "BUG B-7 (deleting a missing key returns 200 and the key count goes negative)"
+	bugB8 = "BUG B-8 (unavailable-peer and timeout errors become HTTP 500)"
 	// New bugs found by integration tests use B-I13 onward (the unit agent numbers its own from B-13).
 	bugBI13 = "BUG B-I13 (GET / service info reports an empty node_id: kvstore.NewKVStore drops its nodeId argument)"
 	bugBI14 = "BUG B-I14 (a DELETE of a missing key forwarded over gRPC returns 200: GRPCServer.ForwardDelete maps ErrNotFound to Success:true)"
@@ -597,8 +598,8 @@ func (n *node) metric(name string) (float64, error) {
 	return 0, fmt.Errorf("/metrics on %s: metric %s not found", n.id, name)
 }
 
-// seqNum calls the node's GetSeqNum RPC directly.
-func (n *node) seqNum() (uint64, error) {
+// seqNum calls the node's GetSeqNum RPC directly for one shard.
+func (n *node) seqNum(shardID string) (uint64, error) {
 	conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", n.grpcPort), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return 0, err
@@ -606,7 +607,8 @@ func (n *node) seqNum() (uint64, error) {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	resp, err := kvgrpc.NewKVStoreClient(conn).GetSeqNum(ctx, &kvgrpc.GetSeqNumRequest{})
+	resp, err := kvgrpc.NewKVStoreClient(conn).GetSeqNum(
+		metadata.AppendToOutgoingContext(ctx, "kv-shard-id", shardID), &kvgrpc.GetSeqNumRequest{})
 	if err != nil {
 		return 0, fmt.Errorf("GetSeqNum on %s: %w", n.id, err)
 	}

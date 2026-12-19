@@ -38,7 +38,7 @@ func chdirTemp(t *testing.T) string {
 // openEngineHere opens a storage engine in the current working directory.
 func openEngineHere(t *testing.T) *storageengine.StorageEngine {
 	t.Helper()
-	engine, err := storageengine.OpenStorageEngine(64*1024*1024, 64*1024*1024, 4096, 10)
+	engine, err := storageengine.OpenStorageEngine("data", 64*1024*1024, 64*1024*1024, 4096, 10)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -58,7 +58,7 @@ func newTestCoord(t *testing.T, o coordOpts) (*Coordinator, *storageengine.Stora
 	t.Helper()
 	chdirTemp(t)
 	engine := openEngineHere(t)
-	return NewCoordinator(engine, NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, o.followers), engine
+	return newSingleShard(engine, NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, o.followers), engine
 }
 
 // recordingClient is a mockNodeClient that records which methods were called.
@@ -114,12 +114,14 @@ func (cc coordClient) ForwardDelete(ctx context.Context, key string) error {
 	return cc.c.Delete(ctx, key)
 }
 func (cc coordClient) ReplicateEntry(ctx context.Context, e LogEntry) error {
-	return cc.c.ReplicateEntry(e)
+	return cc.c.shards[0].ReplicateEntry(e)
 }
-func (cc coordClient) GetSeqNum(ctx context.Context) (uint64, error) { return cc.c.GetSeqNum(), nil }
+func (cc coordClient) GetSeqNum(ctx context.Context) (uint64, error) {
+	return cc.c.shards[0].GetSeqNum(), nil
+}
 func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
 	var batch []LogEntry
-	err := cc.c.Scan(func(k string, v []byte) error {
+	err := cc.c.shards[0].Scan(func(k string, v []byte) error {
 		batch = append(batch, LogEntry{Key: k, Value: slices.Clone(v)})
 		if len(batch) >= 500 {
 			if err := onChunk(0, batch, false); err != nil {
@@ -132,7 +134,7 @@ func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func
 	if err != nil {
 		return err
 	}
-	return onChunk(cc.c.GetSeqNum(), batch, true)
+	return onChunk(cc.c.shards[0].GetSeqNum(), batch, true)
 }
 
 func mustGet(t *testing.T, c *Coordinator, key string) string {
@@ -178,7 +180,7 @@ func TestOwnsKey_Bounds(t *testing.T) {
 		{"", "", "anything", true},
 	}
 	for _, tc := range tests {
-		c := &Coordinator{minKey: tc.min, maxKey: tc.max}
+		c := &Shard{minKey: tc.min, maxKey: tc.max}
 		if got := c.ownsKey(tc.key); got != tc.want {
 			t.Errorf("[%q,%q).ownsKey(%q) = %v, want %v", tc.min, tc.max, tc.key, got, tc.want)
 		}
@@ -334,8 +336,8 @@ func TestCoordinator_Remote_WritesGoToShardLeader(t *testing.T) {
 	if _, err := engine.Get("K"); !errors.Is(err, storageengine.ErrKeyNotFound) {
 		t.Errorf("remote key written locally: err = %v", err)
 	}
-	if c.GetSeqNum() != 0 {
-		t.Errorf("forwarded writes advanced local seq to %d, want 0", c.GetSeqNum())
+	if c.shards[0].GetSeqNum() != 0 {
+		t.Errorf("forwarded writes advanced local seq to %d, want 0", c.shards[0].GetSeqNum())
 	}
 }
 
@@ -435,8 +437,8 @@ func TestCoordinator_Leader_ReplicatesToAllFollowers(t *testing.T) {
 	if _, err := engine.Get("k"); !errors.Is(err, storageengine.ErrKeyNotFound) {
 		t.Errorf("leader engine still has k: %v", err)
 	}
-	if c.GetSeqNum() != 2 {
-		t.Errorf("leader seq = %d, want 2", c.GetSeqNum())
+	if c.shards[0].GetSeqNum() != 2 {
+		t.Errorf("leader seq = %d, want 2", c.shards[0].GetSeqNum())
 	}
 }
 
@@ -515,18 +517,18 @@ func TestReplication_ConcurrentOverwrites_ReplicasConverge_Stress(t *testing.T) 
 	const n = writers * perWriter
 	// Leader and follower share one temp dir; see TestLeaderRecovery_FromRealFollower.
 	chdirTemp(t)
-	follower := NewCoordinator(openEngineHere(t), NewShardRouter(nil), nil, "", "", false, nil)
+	follower := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", false, nil)
 
 	var applied atomic.Int64
 	allDone := make(chan struct{})
 	tap := &mockNodeClient{replicateEntryFunc: func(_ context.Context, e LogEntry) error {
-		err := follower.ReplicateEntry(e)
+		err := follower.shards[0].ReplicateEntry(e)
 		if applied.Add(1) == n {
 			close(allDone)
 		}
 		return err
 	}}
-	leader := NewCoordinator(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
+	leader := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
 
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {
@@ -565,22 +567,22 @@ func TestReplicateEntry_Operations(t *testing.T) {
 	// replication must bypass that guard.
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
 
-	if err := c.ReplicateEntry(LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: []byte("v")}); err != nil {
+	if err := c.shards[0].ReplicateEntry(LogEntry{SeqNum: 1, Operation: "PUT", Key: "k", Value: []byte("v")}); err != nil {
 		t.Fatalf("PUT: %v", err)
 	}
 	if v, err := engine.Get("k"); err != nil || string(v) != "v" {
 		t.Fatalf("after PUT: Get = (%q, %v), want v", v, err)
 	}
-	if err := c.ReplicateEntry(LogEntry{SeqNum: 2, Operation: "DELETE", Key: "k"}); err != nil {
+	if err := c.shards[0].ReplicateEntry(LogEntry{SeqNum: 2, Operation: "DELETE", Key: "k"}); err != nil {
 		t.Fatalf("DELETE: %v", err)
 	}
 	if _, err := engine.Get("k"); !errors.Is(err, storageengine.ErrKeyNotFound) {
 		t.Fatalf("after DELETE: err = %v, want ErrKeyNotFound", err)
 	}
-	if err := c.ReplicateEntry(LogEntry{SeqNum: 3, Operation: "DELETE", Key: "absent"}); err != nil {
+	if err := c.shards[0].ReplicateEntry(LogEntry{SeqNum: 3, Operation: "DELETE", Key: "absent"}); err != nil {
 		t.Fatalf("DELETE of absent key: err = %v, want nil (idempotent)", err)
 	}
-	if err := c.ReplicateEntry(LogEntry{SeqNum: 4, Operation: "BOGUS", Key: "k"}); err == nil {
+	if err := c.shards[0].ReplicateEntry(LogEntry{SeqNum: 4, Operation: "BOGUS", Key: "k"}); err == nil {
 		t.Fatal("unknown operation: err = nil, want error")
 	}
 }
@@ -592,14 +594,14 @@ func TestSeqNum_LeaderIncrementsPerLocalWrite(t *testing.T) {
 		if err := c.Put(ctx, k, []byte("v")); err != nil {
 			t.Fatal(err)
 		}
-		if got := c.GetSeqNum(); got != uint64(i+1) {
+		if got := c.shards[0].GetSeqNum(); got != uint64(i+1) {
 			t.Fatalf("after write %d: seq = %d, want %d", i+1, got, i+1)
 		}
 	}
 	if err := c.Delete(ctx, "a"); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.GetSeqNum(); got != 4 {
+	if got := c.shards[0].GetSeqNum(); got != 4 {
 		t.Fatalf("after delete: seq = %d, want 4", got)
 	}
 }
@@ -607,11 +609,11 @@ func TestSeqNum_LeaderIncrementsPerLocalWrite(t *testing.T) {
 func TestSeqNum_FollowerAdvancesOnReplicate(t *testing.T) {
 	c, _ := newTestCoord(t, coordOpts{isLeader: false})
 	for seq := uint64(1); seq <= 5; seq++ {
-		if err := c.ReplicateEntry(LogEntry{SeqNum: seq, Operation: "PUT", Key: "k", Value: []byte("v")}); err != nil {
+		if err := c.shards[0].ReplicateEntry(LogEntry{SeqNum: seq, Operation: "PUT", Key: "k", Value: []byte("v")}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := c.GetSeqNum(); got != 5 {
+	if got := c.shards[0].GetSeqNum(); got != 5 {
 		t.Fatalf("BUG B-4 (follower seq num never advances on ReplicateEntry): got seq %d, want 5", got)
 	}
 }
@@ -626,11 +628,11 @@ func TestSeqNum_PersistsAcrossRestart(t *testing.T) {
 	}
 	// Restart: reopen the engine from the same directory.
 	engine2 := openEngineHere(t)
-	c2 := NewCoordinator(engine2, NewShardRouter(nil), nil, "", "", true, nil)
+	c2 := newSingleShard(engine2, NewShardRouter(nil), nil, "", "", true, nil)
 	if got := mustGet(t, c2, "b"); got != "v" {
 		t.Fatalf("data not recovered: Get(b) = %q", got)
 	}
-	if got := c2.GetSeqNum(); got != 3 {
+	if got := c2.shards[0].GetSeqNum(); got != 3 {
 		t.Fatalf("BUG B-4 (seq num is not persisted across restart): got seq %d after restart, want 3", got)
 	}
 }
@@ -642,16 +644,16 @@ func TestSeqNum_PersistsAcrossRestart(t *testing.T) {
 func TestApplySnapshot_MultiChunk(t *testing.T) {
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
 
-	if err := c.ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}}, false); err != nil {
+	if err := c.shards[0].ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}}, false); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.GetSeqNum(); got != 0 {
+	if got := c.shards[0].GetSeqNum(); got != 0 {
 		t.Fatalf("seq after non-final chunk = %d, want 0", got)
 	}
-	if err := c.ApplySnapshot(77, []LogEntry{{Key: "c", Value: []byte("3")}}, true); err != nil {
+	if err := c.shards[0].ApplySnapshot(77, []LogEntry{{Key: "c", Value: []byte("3")}}, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.GetSeqNum(); got != 77 {
+	if got := c.shards[0].GetSeqNum(); got != 77 {
 		t.Fatalf("seq after final chunk = %d, want 77", got)
 	}
 	for k, want := range map[string]string{"a": "1", "b": "2", "c": "3"} {
@@ -663,10 +665,10 @@ func TestApplySnapshot_MultiChunk(t *testing.T) {
 
 func TestApplySnapshot_EmptyFinalChunkSetsSeq(t *testing.T) {
 	c, _ := newTestCoord(t, coordOpts{isLeader: false})
-	if err := c.ApplySnapshot(9, nil, true); err != nil {
+	if err := c.shards[0].ApplySnapshot(9, nil, true); err != nil {
 		t.Fatal(err)
 	}
-	if got := c.GetSeqNum(); got != 9 {
+	if got := c.shards[0].GetSeqNum(); got != 9 {
 		t.Fatalf("seq = %d, want 9", got)
 	}
 }
@@ -690,7 +692,7 @@ func TestRecoverIfNeeded_FollowerDonorErrorMidStream(t *testing.T) {
 	if err := c.RecoverIfNeeded(context.Background()); !errors.Is(err, sentinel) {
 		t.Fatalf("err = %v, want %v", err, sentinel)
 	}
-	if got := c.GetSeqNum(); got != 0 {
+	if got := c.shards[0].GetSeqNum(); got != 0 {
 		t.Fatalf("seq after incomplete snapshot = %d, want 0", got)
 	}
 }
@@ -732,19 +734,19 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 	// shared file is harmless; all reads come from the memtables.
 	chdirTemp(t)
 	fEngine := openEngineHere(t)
-	follower := NewCoordinator(fEngine, NewShardRouter(nil), nil, "", "", false, nil)
+	follower := newSingleShard(fEngine, NewShardRouter(nil), nil, "", "", false, nil)
 
 	var replicated atomic.Int64
 	allReplicated := make(chan struct{})
 	keys := []string{"a", "b", "c"}
 	tap := &mockNodeClient{replicateEntryFunc: func(ctx context.Context, e LogEntry) error {
-		err := follower.ReplicateEntry(e)
+		err := follower.shards[0].ReplicateEntry(e)
 		if replicated.Add(1) == int64(len(keys)) {
 			close(allReplicated)
 		}
 		return err
 	}}
-	l1 := NewCoordinator(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
+	l1 := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
 	for _, k := range keys {
 		if err := l1.Put(context.Background(), k, []byte("v-"+k)); err != nil {
 			t.Fatal(err)
@@ -758,7 +760,7 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 
 	// Leader disk wiped: restart in a fresh, empty directory.
 	chdirTemp(t)
-	l2 := NewCoordinator(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
+	l2 := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
 	if err := l2.RecoverIfNeeded(context.Background()); err != nil {
 		t.Fatalf("RecoverIfNeeded: %v", err)
 	}
@@ -767,10 +769,10 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 		if err != nil || string(v) != "v-"+k {
 			t.Fatalf("BUG B-4 (follower seq num stays 0, so an empty leader never picks it as donor): "+
 				"follower seq = %d; recovered leader Get(%q) = (%q, %v), want %q",
-				follower.GetSeqNum(), k, v, err, "v-"+k)
+				follower.shards[0].GetSeqNum(), k, v, err, "v-"+k)
 		}
 	}
-	if got, want := l2.GetSeqNum(), uint64(len(keys)); got != want {
+	if got, want := l2.shards[0].GetSeqNum(), uint64(len(keys)); got != want {
 		t.Errorf("recovered leader seq = %d, want %d", got, want)
 	}
 }
@@ -782,18 +784,18 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 func TestApplySnapshot_EngineErrorStopsAndReturns(t *testing.T) {
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
 
-	if err := c.ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false); err != nil {
+	if err := c.shards[0].ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false); err != nil {
 		t.Fatalf("first chunk: %v", err)
 	}
 	if err := os.RemoveAll("data/wal"); err != nil {
 		t.Fatal(err)
 	}
 
-	err := c.ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}, {Key: "c", Value: []byte("3")}}, true)
+	err := c.shards[0].ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}, {Key: "c", Value: []byte("3")}}, true)
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("ApplySnapshot with failing engine: err = %v, want an fs.ErrNotExist error from the WAL", err)
 	}
-	if got := c.GetSeqNum(); got != 0 {
+	if got := c.shards[0].GetSeqNum(); got != 0 {
 		t.Fatalf("seq after failed final chunk = %d, want 0 (snapshot incomplete)", got)
 	}
 	for _, k := range []string{"b", "c"} {
@@ -803,5 +805,73 @@ func TestApplySnapshot_EngineErrorStopsAndReturns(t *testing.T) {
 	}
 	if v, err := engine.Get("a"); err != nil || string(v) != "1" {
 		t.Errorf("Get(a) from the earlier successful chunk = (%q, %v), want 1", v, err)
+	}
+}
+
+/* ====================================================================================
+	Nodes in several shards
+==================================================================================== */
+
+// A node that leads one shard and follows another must use the right role, engine
+// and sequence counter for each.
+func TestCoordinator_MultiShard_RolesAndStateAreSeparate(t *testing.T) {
+	root := t.TempDir()
+	open := func(id string) *storageengine.StorageEngine {
+		t.Helper()
+		e, err := storageengine.OpenStorageEngine(root+"/"+id, 64<<20, 64<<20, 4096, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	ch := make(chan LogEntry, 4)
+	otherLeader := &recordingClient{}
+	led := NewShard(ShardConfig{ID: "led", MinKey: "", MaxKey: "M", IsLeader: true,
+		Engine: open("led"), Followers: []NodeClient{chanFollower(ch, nil)}})
+	followed := NewShard(ShardConfig{ID: "followed", MinKey: "M", MaxKey: "",
+		Engine: open("followed"), LeaderClient: otherLeader})
+	c := NewCoordinator(NewShardRouter(nil), led, followed)
+	ctx := context.Background()
+
+	// Led shard: applied locally and replicated.
+	if err := c.Put(ctx, "A", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if e := recvEntry(t, ch); e.Key != "A" {
+		t.Fatalf("replicated %+v, want key A", e)
+	}
+	// Followed shard: proxied to its leader, not applied here.
+	if err := c.Put(ctx, "Z", []byte("2")); err != nil {
+		t.Fatal(err)
+	}
+	if got := otherLeader.Calls(); !slices.Equal(got, []string{"put:Z=2"}) {
+		t.Fatalf("calls to the other shard's leader = %v, want [put:Z=2]", got)
+	}
+	if _, err := c.Get(ctx, "Z"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Get(Z) before replication err = %v, want ErrNotFound", err)
+	}
+
+	// Replication into the followed shard must not reach the led one.
+	if err := followed.ReplicateEntry(LogEntry{SeqNum: 1, Operation: "PUT", Key: "Z", Value: []byte("2")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGet(t, c, "Z"); got != "2" {
+		t.Fatalf("Get(Z) = %q, want 2", got)
+	}
+	for s, want := range map[*Shard]string{led: "A", followed: "Z"} {
+		var keys []string
+		if err := s.Scan(func(k string, _ []byte) error { keys = append(keys, k); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(keys, []string{want}) {
+			t.Errorf("shard %s holds %v, want [%s]", s.id, keys, want)
+		}
+	}
+	if led.GetSeqNum() != 1 {
+		t.Errorf("led shard seq = %d, want 1", led.GetSeqNum())
+	}
+
+	if _, err := c.Shard("nope"); !errors.Is(err, ErrUnknownShard) {
+		t.Errorf("Shard(nope) err = %v, want ErrUnknownShard", err)
 	}
 }

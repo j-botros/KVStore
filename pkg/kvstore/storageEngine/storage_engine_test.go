@@ -279,7 +279,7 @@ func TestStorageEngine_Compact_MultiOutput(t *testing.T) {
 	e := newTestEngine(t)
 
 	// Determine exactly how many bytes 2 entries take up
-	cw, _ := newCompactionWriter(newSst(999, 1, e.crcTable, e.sstCapacity))
+	cw, _ := newCompactionWriter(newSst("data", 999, 1, e.crcTable, e.sstCapacity))
 	cw.writeEntry(&entry{key: "k1", value: []byte("v1"), seq: 1})
 	cw.writeEntry(&entry{key: "k2", value: []byte("v2"), seq: 2})
 	twoEntrySize := uint64(cw.currentBlockBuf.Len())
@@ -621,7 +621,7 @@ const (
 func TestRebuildEngine_EmptyDataDir(t *testing.T) {
 	setupTestDir(t)
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -665,7 +665,7 @@ func TestRebuildEngine_SstOnly_NoWal(t *testing.T) {
 		t.Fatalf("RemoveAll data/wal: %v", err)
 	}
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -695,7 +695,7 @@ func TestRebuildEngine_WalOnly_NoSst(t *testing.T) {
 	// Deliberate: no flush.
 	lastWrittenSeq := live.nextSeq - 1
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -738,7 +738,7 @@ func TestRebuildEngine_SstAndWal(t *testing.T) {
 		}
 	}
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -774,7 +774,7 @@ func TestRebuildEngine_NextSeqIsStrictlyGreater(t *testing.T) {
 	live.Put("u", []byte("u"))
 	lastSeqBeforeCrash := live.nextSeq - 1
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -795,7 +795,7 @@ func TestRebuildEngine_NextFileNumberIsStrictlyGreater(t *testing.T) {
 	}
 	lastFilenumBeforeCrash := live.nextFileNumber - 1
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -826,13 +826,13 @@ func TestRebuildEngine_MultipleWals_ImmutableOrder(t *testing.T) {
 		{3, "w2", "v2"},
 	}
 	for _, e := range walEntries {
-		w := newWal(e.logNum, crcTab)
+		w := newWal("data", e.logNum, crcTab)
 		if err := w.writeLog(e.key, []byte(e.val), false, e.logNum); err != nil {
 			t.Fatalf("writeLog(%q): %v", e.key, err)
 		}
 	}
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -868,7 +868,7 @@ func TestRebuildEngine_NonLogFilesIgnored(t *testing.T) {
 	os.WriteFile("data/wal/bad-name.log", []byte("junk"), 0644)
 	os.Mkdir("data/wal/subdir", 0755)
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -913,7 +913,7 @@ func TestRebuildEngine_CorruptSst(t *testing.T) {
 	f.WriteAt([]byte{0, 0, 0, 0, 0, 0, 0, 0}, fi.Size()-8)
 	f.Close()
 
-	_, err = rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	_, err = rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err == nil {
 		t.Fatal("expected error for corrupt SST, got nil")
 	}
@@ -945,7 +945,7 @@ func TestRebuildEngine_RoundTrip(t *testing.T) {
 	filenumBeforeCrash := live.nextFileNumber - 1
 	live = nil // simulate crash
 
-	e, err := rebuildEngine(rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
@@ -1003,7 +1003,7 @@ func TestOpenStorageEngine_NoDataDir_FreshEngine(t *testing.T) {
 	setupTestDir(t)
 	// No data/ directory created — first-run path.
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1030,7 +1030,7 @@ func TestOpenStorageEngine_EmptyDataDir_FreshEngine(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1058,7 +1058,7 @@ func TestOpenStorageEngine_WalOnly_RecoverData(t *testing.T) {
 	lastWrittenSeq := live.nextSeq - 1
 	live = nil // simulate crash
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1098,7 +1098,7 @@ func TestOpenStorageEngine_SstAndWal_RecoverData(t *testing.T) {
 	}
 	live = nil // simulate crash
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1125,7 +1125,7 @@ func TestOpenStorageEngine_SstAndWal_RecoverData(t *testing.T) {
 func TestOpenStorageEngine_FreshEngine_IsOperational(t *testing.T) {
 	setupTestDir(t)
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1156,7 +1156,7 @@ func TestOpenStorageEngine_RecoveredEngine_IsOperational(t *testing.T) {
 	filenumBeforeCrash := live.nextFileNumber - 1
 	live = nil // simulate crash
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
@@ -1195,7 +1195,7 @@ func TestOpenStorageEngine_StatError_ReturnsError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err == nil {
 		t.Fatal("expected non-nil error when data/ is a file, got nil")
 	}
@@ -1210,7 +1210,7 @@ func TestOpenStorageEngine_StatError_ReturnsError(t *testing.T) {
 func TestOpenStorageEngine_Idempotent_MultipleOpens(t *testing.T) {
 	// First open: fresh engine, write + flush.
 	setupTestDir(t)
-	e1, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e1, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("first OpenStorageEngine: %v", err)
 	}
@@ -1223,7 +1223,7 @@ func TestOpenStorageEngine_Idempotent_MultipleOpens(t *testing.T) {
 	e1 = nil // clean shutdown
 
 	// Second open: data/ now exists, should recover the flushed SST.
-	e2, err := OpenStorageEngine(openMemCap, openSstCap, openL0Cap, openGrowthFact)
+	e2, err := OpenStorageEngine("data", openMemCap, openSstCap, openL0Cap, openGrowthFact)
 	if err != nil {
 		t.Fatalf("second OpenStorageEngine: %v", err)
 	}
@@ -1245,7 +1245,7 @@ func TestOpenStorageEngine_Idempotent_MultipleOpens(t *testing.T) {
 func rotateToImmutable(e *StorageEngine) {
 	e.mu.Lock()
 	e.immutables = append(e.immutables, e.active)
-	e.active = newMemlog(e.nextFileNumber, e.crcTable)
+	e.active = newMemlog("data", e.nextFileNumber, e.crcTable)
 	e.nextFileNumber++
 	e.mu.Unlock()
 }
@@ -1359,7 +1359,7 @@ func TestEngine_NewestWinsAcrossLayers(t *testing.T) {
 
 func reopen(t *testing.T) *StorageEngine {
 	t.Helper()
-	e, err := OpenStorageEngine(defaultSstCapacity, defaultSstCapacity, 4096, 10)
+	e, err := OpenStorageEngine("data", defaultSstCapacity, defaultSstCapacity, 4096, 10)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
@@ -1468,7 +1468,7 @@ func waitQuiet(t *testing.T, e *StorageEngine, d time.Duration) {
 // older SST with the same key stays in L0 and shadows it.
 func TestEngine_RestartThenCompaction_NewestStillWins(t *testing.T) {
 	setupTestDir(t)
-	e1, err := OpenStorageEngine(defaultSstCapacity, defaultSstCapacity, 4096, 10)
+	e1, err := OpenStorageEngine("data", defaultSstCapacity, defaultSstCapacity, 4096, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1484,7 +1484,7 @@ func TestEngine_RestartThenCompaction_NewestStillWins(t *testing.T) {
 	}
 
 	// Reopen with a tiny L0 capacity so the next flush triggers compaction.
-	e2, err := OpenStorageEngine(defaultSstCapacity, defaultSstCapacity, 1, 10)
+	e2, err := OpenStorageEngine("data", defaultSstCapacity, defaultSstCapacity, 1, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1644,7 +1644,7 @@ func TestEngine_AutoFlush_NoDuplicateFlushes_Stress(t *testing.T) {
 
 	const memCap = 200
 	setupTestDir(t)
-	e := newStorageEngine(memCap, defaultSstCapacity, 1<<40, 10) // compaction effectively off
+	e := newStorageEngine("data", memCap, defaultSstCapacity, 1<<40, 10) // compaction effectively off
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)

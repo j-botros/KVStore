@@ -10,8 +10,13 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+// StatsSource reports storage metrics: one engine, or a node's shards combined.
+type StatsSource interface {
+	Stats() storageengine.StorageEngineStats
+}
+
 type MonitoringController struct {
-	engine *storageengine.StorageEngine
+	source StatsSource
 
 	// Gauges — refreshed on each scrape
 	keysTotal         prometheus.Gauge
@@ -53,9 +58,9 @@ var (
 	})
 )
 
-func NewMonitoringController(engine *storageengine.StorageEngine) *MonitoringController {
+func NewMonitoringController(source StatsSource) *MonitoringController {
 	mc := &MonitoringController{
-		engine: engine,
+		source: source,
 		keysTotal: promauto.NewGauge(prometheus.GaugeOpts{
 			Name: "kv_keys_total",
 			Help: "Current estimated number of live keys in the store.",
@@ -74,14 +79,14 @@ func NewMonitoringController(engine *storageengine.StorageEngine) *MonitoringCon
 		}),
 	}
 
-	// Register storage-layer counters using CounterFunc to dynamically read from the engine
+	// Register storage-layer counters using CounterFunc to dynamically read from the source
 	promauto.NewCounterFunc(
 		prometheus.CounterOpts{
 			Name: "kv_compaction_runs_total",
 			Help: "Total number of compaction runs completed.",
 		},
 		func() float64 {
-			return float64(engine.Stats().CompactionRunsTotal)
+			return float64(source.Stats().CompactionRunsTotal)
 		},
 	)
 
@@ -91,7 +96,7 @@ func NewMonitoringController(engine *storageengine.StorageEngine) *MonitoringCon
 			Help: "Total number of memtable flush runs completed.",
 		},
 		func() float64 {
-			return float64(engine.Stats().FlushRunsTotal)
+			return float64(source.Stats().FlushRunsTotal)
 		},
 	)
 
@@ -107,9 +112,9 @@ func (mc *MonitoringController) RegisterRoutes(mux *http.ServeMux) {
 	}))
 }
 
-// refreshGauges reads a Stats() snapshot from the engine and updates all Gauge metrics.
+// refreshGauges reads a Stats() snapshot from the source and updates all Gauge metrics.
 func (mc *MonitoringController) refreshGauges() {
-	stats := mc.engine.Stats()
+	stats := mc.source.Stats()
 	mc.keysTotal.Set(float64(stats.KeysTotal))
 	mc.walSizeBytes.Set(float64(stats.WalSizeBytes))
 	mc.sstableDiskUsage.Set(float64(stats.SstableDiskUsageBytes))

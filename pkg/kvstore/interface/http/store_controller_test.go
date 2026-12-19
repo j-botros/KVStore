@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 	if err := os.Chdir(metricsDir); err != nil {
 		log.Fatal(err)
 	}
-	metricsEngine, err = storageengine.OpenStorageEngine(64<<20, 64<<20, 4096, 10)
+	metricsEngine, err = storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -118,6 +118,17 @@ func blockUntilDone(ctx context.Context) error {
 
 var defaultTimeouts = StoreTimeouts{Get: 2 * time.Second, Put: 2 * time.Second, Delete: 2 * time.Second}
 
+// newSingleShard builds a coordinator for a node that holds exactly one shard.
+func newSingleShard(
+	engine *storageengine.StorageEngine, router *coordinator.ShardRouter, leaderClient coordinator.NodeClient,
+	minKey, maxKey string, isLeader bool, followers []coordinator.NodeClient,
+) *coordinator.Coordinator {
+	return coordinator.NewCoordinator(router, coordinator.NewShard(coordinator.ShardConfig{
+		ID: "s1", MinKey: minKey, MaxKey: maxKey, IsLeader: isLeader,
+		Engine: engine, LeaderClient: leaderClient, Followers: followers,
+	}))
+}
+
 type srvOpts struct {
 	minKey, maxKey string
 	isLeader       bool
@@ -130,11 +141,11 @@ type srvOpts struct {
 func newServer(t *testing.T, o srvOpts) http.Handler {
 	t.Helper()
 	chdir(t, t.TempDir())
-	engine, err := storageengine.OpenStorageEngine(64<<20, 64<<20, 4096, 10)
+	engine, err := storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	coord := coordinator.NewCoordinator(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
+	coord := newSingleShard(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
 	to := defaultTimeouts
 	if o.timeouts != nil {
 		to = *o.timeouts
@@ -453,7 +464,7 @@ func TestHTTP_Timeouts_StatusIs504(t *testing.T) {
 func useMetricsEngine(t *testing.T) http.Handler {
 	t.Helper()
 	chdir(t, metricsDir)
-	coord := coordinator.NewCoordinator(metricsEngine, coordinator.NewShardRouter(nil), nil, "", "", true, nil)
+	coord := newSingleShard(metricsEngine, coordinator.NewShardRouter(nil), nil, "", "", true, nil)
 	mux := http.NewServeMux()
 	NewStoreController(coord, defaultTimeouts).RegisterRoutes(mux)
 	metricsCtrl.RegisterRoutes(mux)

@@ -204,7 +204,7 @@ func TestScan_MultipleImmutableMemtables(t *testing.T) {
 	e.mu.Lock()
 	old := e.active
 	e.immutables = append(e.immutables, old)
-	e.active = newMemlog(e.nextFileNumber, e.crcTable)
+	e.active = newMemlog("data", e.nextFileNumber, e.crcTable)
 	e.nextFileNumber++
 	e.mu.Unlock()
 
@@ -223,4 +223,3 @@ func TestScan_MultipleImmutableMemtables(t *testing.T) {
 		}
 	}
 }
-

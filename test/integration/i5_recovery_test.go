@@ -112,7 +112,7 @@ func TestI5_FollowerSeqNumAdvances(t *testing.T) {
 	want := map[string]string{}
 	writeAndReplicate(t, c, "sq%02d", 10, want)
 
-	leaderSeq, err := leader.seqNum()
+	leaderSeq, err := leader.seqNum("shard-1")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestI5_FollowerSeqNumAdvances(t *testing.T) {
 	}
 	for _, f := range []*node{c.node("n1"), c.node("n2")} {
 		if err := eventually(t, replTimeout, func() error {
-			s, err := f.seqNum()
+			s, err := f.seqNum("shard-1")
 			if err != nil {
 				return err
 			}
@@ -136,7 +136,7 @@ func TestI5_FollowerSeqNumAdvances(t *testing.T) {
 
 	// And the seq num must survive a restart (leader keeps its data on disk).
 	c.restart(leader)
-	s, err := leader.seqNum()
+	s, err := leader.seqNum("shard-1")
 	if err != nil {
 		t.Fatal(err)
 	}
