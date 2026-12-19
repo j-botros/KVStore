@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
@@ -85,6 +86,35 @@ func (c *Coordinator) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	return leader.ForwardDelete(ctx, key)
+}
+
+// Start recovers every local shard in the background and keeps followers up to
+// date. This node's gRPC server must already be running.
+func (c *Coordinator) Start() {
+	for _, s := range c.shards {
+		s.Start()
+	}
+}
+
+// WaitReady waits until every local shard serves requests, or until ctx ends.
+func (c *Coordinator) WaitReady(ctx context.Context) error {
+	for _, s := range c.shards {
+		for !s.Ready() {
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-ctx.Done():
+				return fmt.Errorf("shard %s is still recovering: %w", s.id, ctx.Err())
+			}
+		}
+	}
+	return nil
+}
+
+// Close stops all background work of the local shards and closes their engines.
+func (c *Coordinator) Close() {
+	for _, s := range c.shards {
+		s.Close()
+	}
 }
 
 // RecoverIfNeeded recovers every local shard from its peers, in parallel. One

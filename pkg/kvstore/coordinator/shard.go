@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
@@ -42,8 +43,12 @@ type Shard struct {
 	recovering bool                          // local data is being replaced; guarded by writeMu
 	snapshot   *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
 
-	recoverMu  sync.Mutex  // held during a recovery, so only one runs at a time
-	catchingUp atomic.Bool // a background recovery is running
+	waiting     atomic.Bool    // client requests are refused until the data is usable
+	recoverMu   sync.Mutex     // held during a recovery, so only one runs at a time
+	lastChecked Position       // at the previous recovery check; guarded by recoverMu
+	catchingUp  atomic.Bool    // a recovery started by catchUpLater is running
+	checkDelay  time.Duration  // see followerCheckDelay
+	bg          sync.WaitGroup // background goroutines that use the engine
 
 	ctx   context.Context // ends when the shard closes
 	close context.CancelFunc
@@ -59,6 +64,7 @@ func NewShard(cfg ShardConfig) *Shard {
 		leaderID:     cfg.LeaderID,
 		engine:       cfg.Engine,
 		leaderClient: cfg.LeaderClient,
+		checkDelay:   followerCheckDelay,
 		followers:    cfg.Followers,
 	}
 	s.ctx, s.close = context.WithCancel(context.Background())
@@ -68,8 +74,15 @@ func NewShard(cfg ShardConfig) *Shard {
 	return s
 }
 
-// Close stops replication. Entries still queued are not sent.
-func (s *Shard) Close() { s.close() }
+// Close stops replication and recovery and closes the engine. Entries still queued
+// for followers are not sent. The shard must not be used afterwards.
+func (s *Shard) Close() {
+	s.writeMu.Lock() // so catchUpLater cannot start anything after this
+	s.close()
+	s.writeMu.Unlock()
+	s.bg.Wait()
+	s.engine.Close()
+}
 
 // ownsKey reports whether key falls in this shard's range [minKey, maxKey).
 func (s *Shard) ownsKey(key string) bool {
@@ -83,6 +96,9 @@ func inRange(key, minKey, maxKey string) bool {
 
 // Get reads a key from this node's copy, whether it leads the shard or follows it.
 func (s *Shard) Get(key string) ([]byte, error) {
+	if s.waiting.Load() {
+		return nil, ErrRecovering
+	}
 	value, err := s.engine.Get(key)
 	if errors.Is(err, storageengine.ErrKeyNotFound) {
 		return nil, ErrNotFound
@@ -98,6 +114,9 @@ func (s *Shard) Put(ctx context.Context, key string, value []byte) error {
 			return ErrReadOnly
 		}
 		return s.leaderClient.ForwardPut(ctx, key, value)
+	}
+	if s.waiting.Load() {
+		return ErrRecovering
 	}
 
 	s.writeMu.Lock()
@@ -122,6 +141,9 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 			return ErrReadOnly
 		}
 		return s.leaderClient.ForwardDelete(ctx, key)
+	}
+	if s.waiting.Load() {
+		return ErrRecovering
 	}
 
 	s.writeMu.Lock()

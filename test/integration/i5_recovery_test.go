@@ -201,3 +201,26 @@ func TestI5_WipedLeaderPicksMostUpToDateFollower(t *testing.T) {
 	checkModel(t, bugB4, leader, 50, "ua%03d", wantA)
 	checkModel(t, bugB4, leader, 50, "ub%03d", wantB)
 }
+
+// The whole cluster restarts at once and the leader comes back with an empty disk.
+// It must wait for the followers, take the data back from them, and replicate on.
+func TestI5_FullRestartWithWipedLeader(t *testing.T) {
+	requireBoot(t)
+	c := newCluster(t, topoSingle(), defaultOpts())
+	c.startAll()
+	c.settle("")
+	leader := c.node("n0")
+
+	want := map[string]string{}
+	writeAndReplicate(t, c, "fr%03d", 100, want)
+
+	for _, n := range c.nodes {
+		n.kill()
+	}
+	c.wipe(leader)
+	c.startAll()
+	for _, n := range c.nodes {
+		checkModel(t, "", n, 100, "fr%03d", want)
+	}
+	c.settle("")
+}

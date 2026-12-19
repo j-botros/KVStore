@@ -41,23 +41,52 @@ const (
 
 	// catchUpTimeout bounds one background recovery, in case the leader hangs.
 	catchUpTimeout = 10 * time.Minute
+
+	// positionTimeout bounds asking a peer for its position.
+	positionTimeout = 2 * time.Second
+
+	// leaderPatience is how long a leader without its data insists on hearing from
+	// every follower. After that one is enough.
+	leaderPatience = 10 * time.Second
+
+	// Time between two attempts to recover, and between a follower's checks that it
+	// still keeps up with its leader.
+	recoveryRetryDelay = 250 * time.Millisecond
+	followerCheckDelay = 5 * time.Second
 )
 
 /* ====================================================================================
 	DONOR
 ==================================================================================== */
 
-// Position returns how far this shard's log has got. It survives restarts.
-func (s *Shard) Position() Position {
+// Position tells a peer how far this shard's log has got. A leader that still
+// needs to recover itself returns ErrRecovering.
+func (s *Shard) Position() (Position, error) {
+	if s.isLeader && s.waiting.Load() {
+		return Position{}, ErrRecovering
+	}
+	return s.position(), nil
+}
+
+// position returns how far this shard's log has got. It survives restarts. The
+// data of a damaged follower matches no term, so it reports none.
+func (s *Shard) position() Position {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return Position{Term: s.engine.Term(), SeqNum: s.engine.LastSeq()}
+	pos := Position{Term: s.engine.Term(), SeqNum: s.engine.LastSeq()}
+	if !s.isLeader && s.engine.Damaged() {
+		pos.Term = ""
+	}
+	return pos
 }
 
 // Replay brings a peer at position from up to date. It sends the writes the peer
 // is missing if they are known and few enough, and otherwise a full copy, as of
 // when the call started. Writes continue meanwhile. The final chunk may be empty.
 func (s *Shard) Replay(from Position, send func(ReplayChunk) error) error {
+	if s.isLeader && s.waiting.Load() {
+		return ErrRecovering
+	}
 	view, err := s.engine.NewView()
 	if err != nil {
 		return err
@@ -231,13 +260,75 @@ func (s *Shard) discardSnapshotLocked() {
 	WHEN TO RECOVER
 ==================================================================================== */
 
+// Start recovers the shard in the background and keeps a follower up to date from
+// then on. Until the shard has usable data it refuses client requests. Its peers
+// must be able to reach this node by now, as they may be waiting for it too.
+func (s *Shard) Start() {
+	s.waiting.Store(true)
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		s.maintain()
+	}()
+}
+
+// Ready reports whether the shard serves client requests.
+func (s *Shard) Ready() bool { return !s.waiting.Load() }
+
+func (s *Shard) maintain() {
+	started, lastErr := time.Now(), ""
+	for {
+		ctx, cancel := context.WithTimeout(s.ctx, catchUpTimeout)
+		err := s.recover(ctx, recoverOptions{
+			allFollowers: time.Since(started) < leaderPatience,
+			onlyIfStuck:  s.Ready(),
+		})
+		cancel()
+		if s.ctx.Err() != nil {
+			return
+		}
+
+		if err != nil && err.Error() != lastErr { // log once per problem, not per attempt
+			log.Printf("shard %s: recovery will be retried: %v", s.id, err)
+			lastErr = err.Error()
+		} else if err == nil {
+			lastErr = ""
+		}
+		if s.waiting.Load() && (err == nil || s.canServeStale()) {
+			s.waiting.Store(false)
+			log.Printf("shard %s: ready at seq=%d", s.id, s.GetSeqNum())
+		}
+		if err == nil && s.isLeader {
+			return // from here on the leader's own data is the reference
+		}
+
+		delay := s.checkDelay
+		if err != nil {
+			delay = recoveryRetryDelay
+		}
+		select {
+		case <-time.After(delay):
+		case <-s.ctx.Done():
+			return
+		}
+	}
+}
+
+// canServeStale reports whether a follower that cannot reach its leader may serve
+// what it has: complete data that is possibly out of date.
+func (s *Shard) canServeStale() bool {
+	return !s.isLeader && s.GetSeqNum() > 0 && !s.engine.Damaged()
+}
+
 // catchUpLater recovers from the leader in the background, unless that is already
-// happening.
+// happening. Callers hold writeMu.
 func (s *Shard) catchUpLater() {
-	if !s.catchingUp.CompareAndSwap(false, true) {
+	if s.ctx.Err() != nil || !s.catchingUp.CompareAndSwap(false, true) {
 		return
 	}
+	s.bg.Add(1)
 	go func() {
+		defer s.bg.Done()
 		defer s.catchingUp.Store(false)
 		ctx, cancel := context.WithTimeout(s.ctx, catchUpTimeout)
 		defer cancel()
@@ -251,16 +342,31 @@ func (s *Shard) catchUpLater() {
 // missing, incomplete or behind. A leader recovers from its most up-to-date
 // follower, a follower from its leader.
 func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
+	return s.recover(ctx, recoverOptions{})
+}
+
+type recoverOptions struct {
+	allFollowers bool // a leader needs an answer from every follower, not just one
+	onlyIfStuck  bool // a follower that is behind but progressing is left alone
+}
+
+func (s *Shard) recover(ctx context.Context, o recoverOptions) error {
 	s.recoverMu.Lock()
 	defer s.recoverMu.Unlock()
 	if s.isLeader {
-		return s.recoverLeader(ctx)
+		return s.recoverLeader(ctx, o.allFollowers)
 	}
-	return s.recoverFollower(ctx)
+	return s.recoverFollower(ctx, o.onlyIfStuck)
 }
 
-func (s *Shard) recoverLeader(ctx context.Context) error {
-	mine, damaged := s.Position(), s.engine.Damaged()
+func askPosition(ctx context.Context, peer NodeClient) (Position, error) {
+	ctx, cancel := context.WithTimeout(ctx, positionTimeout)
+	defer cancel()
+	return peer.Position(ctx)
+}
+
+func (s *Shard) recoverLeader(ctx context.Context, needAll bool) error {
+	mine, damaged := s.position(), s.engine.Damaged()
 	if len(s.followers) == 0 || (mine.SeqNum > 0 && !damaged) {
 		if mine.Term == "" {
 			return s.engine.SetTerm(nextTerm(""))
@@ -272,10 +378,11 @@ func (s *Shard) recoverLeader(ctx context.Context) error {
 	var best NodeClient
 	var bestPos Position
 	newestTerm, answers := mine.Term, 0
+	var lastErr error
 	for _, f := range s.followers {
-		pos, err := f.Position(ctx)
+		pos, err := askPosition(ctx, f)
 		if err != nil {
-			log.Printf("shard %s: recovery could not ask a follower for its position: %v", s.id, err)
+			lastErr = err
 			continue
 		}
 		answers++
@@ -284,6 +391,12 @@ func (s *Shard) recoverLeader(ctx context.Context) error {
 			(pos.Term == bestPos.Term && pos.SeqNum > bestPos.SeqNum)) {
 			best, bestPos = f, pos
 		}
+	}
+
+	// Going on without hearing from a follower could lose the only copy of the data.
+	if answers == 0 || (needAll && answers < len(s.followers)) {
+		return fmt.Errorf("the leader has incomplete data, and only %d of %d followers answered: %w",
+			answers, len(s.followers), lastErr)
 	}
 
 	// A damaged leader still has most of its data. Only replace it with a copy
@@ -306,38 +419,40 @@ func (s *Shard) recoverLeader(ctx context.Context) error {
 	log.Printf("shard %s: leader has incomplete data (seq=%d damaged=%v); recovering from the follower at seq=%d",
 		s.id, mine.SeqNum, damaged, bestPos.SeqNum)
 	if err := s.syncFrom(ctx, best, Position{}, newTerm); err != nil {
-		return fmt.Errorf("shard %s: leader recovery from follower failed: %w", s.id, err)
+		return fmt.Errorf("leader recovery from a follower failed: %w", err)
 	}
 	log.Printf("shard %s: leader recovered up to seq=%d", s.id, s.GetSeqNum())
 	return nil
 }
 
-func (s *Shard) recoverFollower(ctx context.Context) error {
+func (s *Shard) recoverFollower(ctx context.Context, onlyIfStuck bool) error {
 	if s.leaderClient == nil {
 		return nil
 	}
-	leader, err := s.leaderClient.Position(ctx)
+	leader, err := askPosition(ctx, s.leaderClient)
 	if err != nil {
-		return fmt.Errorf("shard %s: ask the leader for its position: %w", s.id, err)
+		return fmt.Errorf("ask the leader for its position: %w", err)
 	}
-	mine, damaged := s.Position(), s.engine.Damaged()
-	if mine.Term == leader.Term && mine.SeqNum >= leader.SeqNum && !damaged {
+	mine, damaged := s.position(), s.engine.Damaged()
+	progressed := mine != s.lastChecked
+	s.lastChecked = mine
+	if mine.Term == leader.Term && !damaged &&
+		(mine.SeqNum >= leader.SeqNum || (onlyIfStuck && progressed)) {
 		return nil
 	}
 	if leader.SeqNum == 0 && mine.SeqNum > 0 {
 		// Never throw data away for nothing.
-		log.Printf("shard %s: the leader is empty; keeping local data up to seq=%d", s.id, mine.SeqNum)
+		if progressed {
+			log.Printf("shard %s: the leader is empty; keeping local data up to seq=%d", s.id, mine.SeqNum)
+		}
 		return nil
 	}
 
 	log.Printf("shard %s: follower is out of date (seq=%d term=%q damaged=%v; leader seq=%d term=%q); recovering",
 		s.id, mine.SeqNum, mine.Term, damaged, leader.SeqNum, leader.Term)
-	from := mine
-	if damaged {
-		from = Position{} // entries are missing, so a delta would not do
-	}
-	if err := s.syncFrom(ctx, s.leaderClient, from, ""); err != nil {
-		return fmt.Errorf("shard %s: recover from the leader: %w", s.id, err)
+	// A damaged follower has no term here, so it gets a full copy.
+	if err := s.syncFrom(ctx, s.leaderClient, mine, ""); err != nil {
+		return fmt.Errorf("recover from the leader: %w", err)
 	}
 	log.Printf("shard %s: follower recovered up to seq=%d", s.id, s.GetSeqNum())
 	return nil

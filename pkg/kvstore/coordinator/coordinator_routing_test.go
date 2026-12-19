@@ -117,7 +117,7 @@ func (cc coordClient) ReplicateEntry(ctx context.Context, e LogEntry) error {
 	return cc.c.shards[0].ReplicateEntry(e)
 }
 func (cc coordClient) Position(context.Context) (Position, error) {
-	return cc.c.shards[0].Position(), nil
+	return cc.c.shards[0].Position()
 }
 func (cc coordClient) Replay(_ context.Context, from Position, onChunk func(ReplayChunk) error) error {
 	return cc.c.shards[0].Replay(from, onChunk)

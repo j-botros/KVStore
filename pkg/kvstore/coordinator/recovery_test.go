@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // replica is one node's copy of a single-shard cluster, for recovery tests.
@@ -81,7 +83,7 @@ func (r *replica) damage() {
 func assertSame(t *testing.T, name string, got, want *replica) {
 	t.Helper()
 	dump := func(r *replica) string {
-		out := fmt.Sprintf("%+v", r.shard().Position())
+		out := fmt.Sprintf("%+v", r.shard().position())
 		if err := r.shard().engine.Scan(func(k string, v []byte) error { out += fmt.Sprintf(" %s=%s", k, v); return nil }); err != nil {
 			t.Fatal(err)
 		}
@@ -139,11 +141,11 @@ func TestRecovery_DamagedFollowerGetsFullCopy(t *testing.T) {
 // same history, so the follower needs no copy.
 func TestRecovery_WipedLeaderKeepsTermIfAllAnswer(t *testing.T) {
 	leader, follower := newPair(t)
-	term := leader.shard().Position().Term
+	term := leader.shard().position().Term
 	leader.wipe()
 	leader.start(true, coordClient{follower.c})
 	assertSame(t, "leader", leader, follower)
-	if got := leader.shard().Position().Term; got != term {
+	if got := leader.shard().position().Term; got != term {
 		t.Errorf("term = %q, want %q", got, term)
 	}
 }
@@ -161,7 +163,7 @@ func TestRecovery_UnreachableFollowerThatWasAheadConverges(t *testing.T) {
 	leader.start(true, coordClient{behind.c}, down)
 	leader.put("other", "1") // same sequence number as "lost"
 
-	err := ahead.shard().ReplicateEntry(LogEntry{Term: leader.shard().Position().Term, SeqNum: 4, Operation: "PUT", Key: "other", Value: []byte("1")})
+	err := ahead.shard().ReplicateEntry(LogEntry{Term: leader.shard().position().Term, SeqNum: 4, Operation: "PUT", Key: "other", Value: []byte("1")})
 	if !errors.Is(err, ErrOutOfSync) {
 		t.Errorf("entry of another history: err = %v, want ErrOutOfSync", err)
 	}
@@ -183,14 +185,14 @@ func TestRecovery_DamagedLeader(t *testing.T) {
 	})
 	t.Run("keeps its data if the follower has less", func(t *testing.T) {
 		leader, follower := newPair(t)
-		term := leader.shard().Position().Term
+		term := leader.shard().position().Term
 		leader.put("d", "1")
 		leader.damage()
 		leader.start(true, coordClient{follower.c})
 		if got := mustGet(t, leader.c, "d"); got != "1" {
 			t.Errorf("Get(d) = %q", got)
 		}
-		if got := leader.shard().Position().Term; got <= term {
+		if got := leader.shard().position().Term; got <= term {
 			t.Errorf("term = %q, want one after %q", got, term)
 		}
 		follower.start(false, coordClient{leader.c})
@@ -207,4 +209,116 @@ func TestRecovery_FollowerKeepsDataIfLeaderIsEmpty(t *testing.T) {
 	if got := mustGet(t, follower.c, "a"); got != "1" {
 		t.Errorf("Get(a) = %q, want 1", got)
 	}
+}
+
+/* ====================================================================================
+	Start
+==================================================================================== */
+
+// switchClient is a peer that can be unreachable.
+type switchClient struct {
+	NodeClient
+	down atomic.Bool
+}
+
+func (c *switchClient) Position(ctx context.Context) (Position, error) {
+	if c.down.Load() {
+		return Position{}, errors.New("peer down")
+	}
+	return c.NodeClient.Position(ctx)
+}
+
+// boot opens a replica's directory and starts it the way a node does.
+func (r *replica) boot(isLeader bool, peers ...NodeClient) {
+	r.t.Helper()
+	var leader NodeClient
+	if !isLeader {
+		leader, peers = peers[0], nil
+	}
+	r.c = newSingleShard(openEngineIn(r.t, r.dir), NewShardRouter(nil), leader, "", "", isLeader, peers)
+	r.shard().checkDelay = 20 * time.Millisecond
+	r.c.Start()
+	r.t.Cleanup(r.c.Close)
+}
+
+// A new cluster whose nodes start together must come up by itself.
+func TestStart_NewClusterFormsItself(t *testing.T) {
+	leader, follower := &replica{t: t, dir: t.TempDir()}, &replica{t: t, dir: t.TempDir()}
+	toFollower, toLeader := &switchClient{}, &switchClient{}
+	toFollower.down.Store(true)
+	toLeader.down.Store(true)
+	leader.boot(true, toFollower)
+	follower.boot(false, toLeader)
+	if _, err := leader.c.Get(context.Background(), "k"); !errors.Is(err, ErrRecovering) {
+		t.Errorf("empty leader that reached no follower: Get err = %v, want ErrRecovering", err)
+	}
+	if _, err := leader.shard().Position(); !errors.Is(err, ErrRecovering) {
+		t.Errorf("empty leader offered itself as donor: err = %v, want ErrRecovering", err)
+	}
+
+	toFollower.NodeClient, toLeader.NodeClient = coordClient{follower.c}, coordClient{leader.c}
+	toFollower.down.Store(false)
+	toLeader.down.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, r := range []*replica{leader, follower} {
+		if err := r.c.WaitReady(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	leader.put("k", "v")
+	waitFor(t, "replication", func() bool { return follower.shard().GetSeqNum() == 1 })
+	assertSame(t, "follower", follower, leader)
+}
+
+// A wiped leader must wait for a follower that is slow to start, and not begin an
+// empty history that would replace the follower's data.
+func TestStart_WipedLeaderWaitsForFollower(t *testing.T) {
+	leader, follower := newPair(t)
+	leader.wipe()
+	peer := &switchClient{NodeClient: coordClient{follower.c}}
+	peer.down.Store(true)
+	leader.boot(true, peer)
+	time.Sleep(3 * recoveryRetryDelay)
+	if err := leader.c.Put(context.Background(), "x", nil); !errors.Is(err, ErrRecovering) {
+		t.Errorf("Put before recovery: err = %v, want ErrRecovering", err)
+	}
+	peer.down.Store(false)
+	waitFor(t, "the leader to recover", leader.shard().Ready)
+	assertSame(t, "leader", leader, follower)
+}
+
+// A follower with intact data serves it while its leader is away. One without
+// must not answer "not found" for keys that exist.
+func TestStart_FollowerWithoutLeader(t *testing.T) {
+	_, follower := newPair(t)
+	down := &switchClient{}
+	down.down.Store(true)
+	follower.boot(false, down)
+	waitFor(t, "the follower to serve", follower.shard().Ready)
+	if got := mustGet(t, follower.c, "a"); got != "1" {
+		t.Errorf("Get(a) = %q, want 1", got)
+	}
+
+	follower.c.Close()
+	follower.damage()
+	empty := &replica{t: t, dir: t.TempDir()}
+	for name, r := range map[string]*replica{"damaged": follower, "empty": empty} {
+		r.boot(false, down)
+		time.Sleep(2 * recoveryRetryDelay)
+		if _, err := r.c.Get(context.Background(), "a"); !errors.Is(err, ErrRecovering) {
+			t.Errorf("%s follower: Get err = %v, want ErrRecovering", name, err)
+		}
+	}
+}
+
+// A running follower notices by itself that it misses writes the leader no longer
+// has queued, even if no further write arrives.
+func TestStart_FollowerCatchesUpWithoutNewWrites(t *testing.T) {
+	leader, follower := newPair(t)
+	follower.boot(false, coordClient{leader.c})
+	waitFor(t, "the follower to serve", follower.shard().Ready)
+	leader.put("a", "2") // this leader has no replication queue
+	waitFor(t, "the follower to catch up", func() bool { return follower.shard().GetSeqNum() == 4 })
+	assertSame(t, "follower", follower, leader)
 }

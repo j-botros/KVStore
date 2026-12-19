@@ -588,7 +588,8 @@ func TestGRPC_DeltaRecovery(t *testing.T) {
 	if fmt.Sprint(deltas) != "[false true]" {
 		t.Errorf("delta flags = %v, want a full copy and then a delta", deltas)
 	}
-	if got, want := mustShard(t, follower).Position(), mustShard(t, leader).Position(); got != want || want.Term == "" {
+	got, _ := mustShard(t, follower).Position()
+	if want, _ := mustShard(t, leader).Position(); got != want || want.Term == "" {
 		t.Errorf("follower at %+v, leader at %+v", got, want)
 	}
 	if _, err := follower.Get(ctx, "key-00007"); !errors.Is(err, coordinator.ErrNotFound) {

@@ -131,7 +131,10 @@ func (s *GRPCServer) GetSeqNum(
 	if err != nil {
 		return nil, err
 	}
-	pos := shard.Position()
+	pos, err := shard.Position()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	if err := grpc.SetHeader(ctx, metadata.Pairs(termKey, pos.Term)); err != nil {
 		return nil, err
 	}
