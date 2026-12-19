@@ -41,7 +41,7 @@ func (s *GRPCServer) ForwardGet(ctx context.Context, req *ForwardGetRequest) (*F
 	if errors.Is(err, coordinator.ErrNotFound) {
 		return &ForwardGetResponse{Found: false}, nil
 	} else if err != nil {
-		return nil, status.Errorf(codes.Internal, "get failed: %v", err)
+		return nil, toStatus(err)
 	}
 
 	return &ForwardGetResponse{
@@ -53,15 +53,15 @@ func (s *GRPCServer) ForwardGet(ctx context.Context, req *ForwardGetRequest) (*F
 func (s *GRPCServer) ForwardPut(ctx context.Context, req *ForwardPutRequest) (*ForwardPutResponse, error) {
 	err := s.coordinator.Put(ctx, req.Key, req.Value)
 	if err != nil {
-		return &ForwardPutResponse{Success: false}, status.Errorf(codes.Internal, "put failed: %v", err)
+		return nil, toStatus(err)
 	}
 	return &ForwardPutResponse{Success: true}, nil
 }
 
 func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteRequest) (*ForwardDeleteResponse, error) {
 	err := s.coordinator.Delete(ctx, req.Key)
-	if err != nil && !errors.Is(err, coordinator.ErrNotFound) {
-		return &ForwardDeleteResponse{Success: false}, status.Errorf(codes.Internal, "delete failed: %v", err)
+	if err != nil {
+		return nil, toStatus(err)
 	}
 	return &ForwardDeleteResponse{Success: true}, nil
 }

@@ -9,10 +9,8 @@ import (
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
-	grpcstatus "google.golang.org/grpc/status"
 )
 
 // NodeClientAdapter wraps the generated KVStoreClient and satisfies
@@ -63,10 +61,7 @@ func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
 	resp, err := a.client.ForwardGet(ctx, &ForwardGetRequest{Key: key})
 	if err != nil {
-		if isNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, false, fromStatus(err)
 	}
 	return resp.Value, resp.Found, nil
 }
@@ -74,7 +69,7 @@ func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte,
 func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []byte) error {
 	resp, err := a.client.ForwardPut(ctx, &ForwardPutRequest{Key: key, Value: value})
 	if err != nil {
-		return err
+		return fromStatus(err)
 	}
 	if !resp.Success {
 		return errors.New("remote put reported failure")
@@ -85,10 +80,7 @@ func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []
 func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error {
 	resp, err := a.client.ForwardDelete(ctx, &ForwardDeleteRequest{Key: key})
 	if err != nil {
-		if isNotFound(err) {
-			return coordinator.ErrNotFound
-		}
-		return err
+		return fromStatus(err)
 	}
 	if !resp.Success {
 		return errors.New("remote delete reported failure")
@@ -164,10 +156,4 @@ func toWire(e coordinator.LogEntry) *LogEntry {
 
 func fromWire(e *LogEntry) coordinator.LogEntry {
 	return coordinator.LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
-}
-
-// isNotFound returns true when the gRPC status code is NotFound.
-func isNotFound(err error) bool {
-	st, ok := grpcstatus.FromError(err)
-	return ok && st.Code() == codes.NotFound
 }

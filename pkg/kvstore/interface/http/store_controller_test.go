@@ -601,3 +601,15 @@ func TestHTTP_Put_TooLarge(t *testing.T) {
 		}
 	}
 }
+
+func TestHTTP_UnavailableIs503(t *testing.T) {
+	for _, e := range []error{coordinator.ErrUnavailable, coordinator.ErrRecovering} {
+		leader := &fakeNode{
+			put:    func(context.Context, string, []byte) error { return e },
+			delete: func(context.Context, string) error { return e },
+		}
+		h := newServer(t, srvOpts{leaderClient: leader})
+		wantStatus(t, do(t, h, "POST", "/kv", putJSON("k", "v")), 503, "POST")
+		wantStatus(t, do(t, h, "DELETE", "/kv/k", ""), 503, "DELETE")
+	}
+}
