@@ -102,8 +102,8 @@ func TestI1_NodeLifecycle(t *testing.T) {
 	c.startAll()
 
 	n.mustPut(t, "", "life", "1")
-	if _, err := os.Stat(filepath.Join(n.dir, "data", "wal")); err != nil {
-		t.Fatalf("expected data/wal in the node's own working dir: %v", err)
+	if _, err := os.Stat(filepath.Join(n.dir, "data", "shard-1", "wal")); err != nil {
+		t.Fatalf("expected data/shard-1/wal in the node's own working dir: %v", err)
 	}
 
 	n.term()

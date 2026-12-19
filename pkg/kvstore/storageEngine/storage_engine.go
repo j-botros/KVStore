@@ -103,7 +103,14 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 		return nil, fmt.Errorf("OpenStorageEngine: stat data dir: %w", err)
 	}
 
-	if os.IsNotExist(err) {
+	fresh := os.IsNotExist(err)
+	for _, sub := range []string{"wal", "sstables"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0755); err != nil {
+			return nil, fmt.Errorf("OpenStorageEngine: create data dir: %w", err)
+		}
+	}
+
+	if fresh {
 		// First run — no prior state.
 		return newStorageEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor), nil
 	}

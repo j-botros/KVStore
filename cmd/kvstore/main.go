@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"kvstore/pkg/kvstore"
 	coordinator "kvstore/pkg/kvstore/coordinator"
 	grpcInterface "kvstore/pkg/kvstore/interface/grpc"
@@ -9,6 +10,8 @@ import (
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 	"log"
 	"os"
+	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -27,112 +30,17 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	engine, err := storageengine.OpenStorageEngine(
-		"data",
-		config.Storage.MemtableSizeMb*1024*1024,
-		config.Storage.SstSizeMb*1024*1024,
-		config.Storage.L0SizeMb*1024*1024,
-		config.Storage.LvlGrowthFactor,
-	)
+	coord, err := buildCoordinator(config)
 	if err != nil {
-		log.Fatalf("Failed to open storage engine: %v", err)
+		log.Fatalf("%v", err)
 	}
 
-	// Determine this node's key range, leadership role, and remote shards.
-	topo := resolveTopology(config, config.Server.NodeId)
-	minKey, maxKey, isLeader := topo.minKey, topo.maxKey, topo.isLeader
-
-	// Build a lookup of node ID --> gRPC address.
-	nodeAddrs := make(map[string]string, len(config.Cluster.Nodes))
-	for _, node := range config.Cluster.Nodes {
-		nodeAddrs[node.Id] = node.GrpcAddr
+	// Recover shards that are empty or behind before serving traffic.
+	recoveryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if err := coord.RecoverIfNeeded(recoveryCtx); err != nil {
+		log.Printf("Warning: startup recovery failed: %v", err)
 	}
-
-	// Build a NodeClientAdapter for each follower of this shard (leader only).
-	var followers []coordinator.NodeClient
-	if isLeader {
-		for _, followerId := range topo.followerIDs {
-			addr, ok := nodeAddrs[followerId]
-			if !ok {
-				log.Fatalf("No gRPC address found for follower node %q", followerId)
-			}
-			adapter, adapterErr := grpcInterface.NewNodeClientAdapter(addr)
-			if adapterErr != nil {
-				log.Fatalf("Failed to connect to follower %s at %s: %v", followerId, addr, adapterErr)
-			}
-			followers = append(followers, adapter.ForShard(topo.shardID))
-		}
-	}
-
-	// Build a ShardRouter for forwarding reads and writes to remote shards.
-	// Reads round-robin across all nodes; writes always target the shard leader.
-	var routerConfigs []coordinator.ShardNodeConfig
-	for _, shard := range topo.remoteShards {
-		leaderAddr, ok := nodeAddrs[shard.Leader]
-		if !ok {
-			log.Fatalf("No gRPC address found for shard leader %q", shard.Leader)
-		}
-		leaderAdapter, adapterErr := grpcInterface.NewNodeClientAdapter(leaderAddr)
-		if adapterErr != nil {
-			log.Fatalf("Failed to connect to shard leader %s at %s: %v", shard.Leader, leaderAddr, adapterErr)
-		}
-
-		shardConfig := coordinator.ShardNodeConfig{
-			MinKey: shard.StartKey,
-			MaxKey: shard.EndKey,
-			Leader: leaderAdapter,
-		}
-		for _, followerId := range shard.Followers {
-			addr, ok := nodeAddrs[followerId]
-			if !ok {
-				log.Printf("Warning: no gRPC address for follower %q, skipping", followerId)
-				continue
-			}
-			followerAdapter, adapterErr := grpcInterface.NewNodeClientAdapter(addr)
-			if adapterErr != nil {
-				log.Printf("Warning: failed to connect to follower %s at %s: %v", followerId, addr, adapterErr)
-				continue
-			}
-			shardConfig.Followers = append(shardConfig.Followers, followerAdapter)
-		}
-		routerConfigs = append(routerConfigs, shardConfig)
-	}
-	router := coordinator.NewShardRouter(routerConfigs)
-
-	// Build a leaderClient so followers of this shard can proxy writes to the leader.
-	var leaderClient coordinator.NodeClient
-	if !isLeader && topo.leaderID != "" {
-		addr, ok := nodeAddrs[topo.leaderID]
-		if !ok {
-			log.Fatalf("No gRPC address for this shard's leader %q", topo.leaderID)
-		}
-		adapter, adapterErr := grpcInterface.NewNodeClientAdapter(addr)
-		if adapterErr != nil {
-			log.Fatalf("Failed to connect to shard leader %s at %s: %v", topo.leaderID, addr, adapterErr)
-		}
-		leaderClient = adapter.ForShard(topo.shardID)
-	}
-
-	coord := coordinator.NewCoordinator(router, coordinator.NewShard(coordinator.ShardConfig{
-		ID:           topo.shardID,
-		MinKey:       minKey,
-		MaxKey:       maxKey,
-		IsLeader:     isLeader,
-		Engine:       engine,
-		LeaderClient: leaderClient,
-		Followers:    followers,
-	}))
-
-	// Check if this node needs to recover state from peers before serving traffic:
-	// - Follower recovery: recovers from the leader if empty or behind.
-	// - Peer-assisted leader recovery: recovers from the most up-to-date follower if empty.
-	if (!isLeader && leaderClient != nil) || (isLeader && len(followers) > 0) {
-		recoveryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := coord.RecoverIfNeeded(recoveryCtx); err != nil {
-			log.Printf("Warning: startup recovery failed: %v", err)
-		}
-		cancel()
-	}
+	cancel()
 
 	// Build HTTP handler timeouts from config, falling back to safe defaults if
 	// the fields were omitted from config.yaml (zero value means not set).
@@ -158,7 +66,7 @@ func main() {
 		Put:    putTimeout,
 		Delete: deleteTimeout,
 	})
-	monCtrl := ctrl.NewMonitoringController(engine)
+	monCtrl := ctrl.NewMonitoringController(coord)
 	grpcSrv := grpcInterface.NewGRPCServer(config.Server.NodeId, coord)
 
 	kvstore := kvstore.NewKVStore(storeCtrl, monCtrl, grpcSrv, config.Server.NodeId)
@@ -167,6 +75,76 @@ func main() {
 	if err != nil {
 		log.Fatalf("Server failed to start: %v", err)
 	}
+}
+
+// buildCoordinator opens one storage engine per shard this node replicates and
+// connects the node to its peers.
+func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
+	self := cfg.Server.NodeId
+	topo := resolveTopology(cfg, self)
+	if len(topo.local) == 0 && len(topo.remote) == 0 {
+		return nil, fmt.Errorf("Invalid configuration: no shards are defined")
+	}
+	if !slices.ContainsFunc(cfg.Cluster.Nodes, func(n nodeConfig) bool { return n.Id == self }) {
+		return nil, fmt.Errorf("Invalid configuration: node_id %q is not in cluster.nodes", self)
+	}
+
+	// One connection per peer, shared by every shard.
+	peers := make(map[string]*grpcInterface.NodeClientAdapter, len(cfg.Cluster.Nodes))
+	for _, node := range cfg.Cluster.Nodes {
+		if node.Id == self {
+			continue
+		}
+		peer, err := grpcInterface.NewNodeClientAdapter(node.GrpcAddr)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to connect to node %s at %s: %w", node.Id, node.GrpcAddr, err)
+		}
+		peers[node.Id] = peer
+	}
+
+	var shards []*coordinator.Shard
+	for _, s := range topo.local {
+		engine, err := storageengine.OpenStorageEngine(
+			filepath.Join(cfg.Server.DataDir, s.Id),
+			cfg.Storage.MemtableSizeMb*1024*1024,
+			cfg.Storage.SstSizeMb*1024*1024,
+			cfg.Storage.L0SizeMb*1024*1024,
+			cfg.Storage.LvlGrowthFactor,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("Failed to open storage engine for shard %s: %w", s.Id, err)
+		}
+
+		sc := coordinator.ShardConfig{
+			ID:       s.Id,
+			MinKey:   s.StartKey,
+			MaxKey:   s.EndKey,
+			IsLeader: s.isLeader,
+			Engine:   engine,
+		}
+		role := "follower"
+		if s.isLeader {
+			role = "leader"
+			for _, id := range s.Followers {
+				sc.Followers = append(sc.Followers, peers[id].ForShard(s.Id))
+			}
+		} else {
+			sc.LeaderClient = peers[s.Leader].ForShard(s.Id)
+		}
+		shards = append(shards, coordinator.NewShard(sc))
+		log.Printf("Opened shard %s [%q, %q) as %s", s.Id, s.StartKey, s.EndKey, role)
+	}
+
+	var remote []coordinator.ShardNodeConfig
+	for _, s := range topo.remote {
+		rc := coordinator.ShardNodeConfig{MinKey: s.StartKey, MaxKey: s.EndKey, Leader: peers[s.Leader]}
+		for _, id := range s.Followers {
+			rc.Followers = append(rc.Followers, peers[id])
+		}
+		remote = append(remote, rc)
+	}
+
+	return coordinator.NewCoordinator(coordinator.NewShardRouter(remote), shards...), nil
 }
 
 /* ====================================================================================

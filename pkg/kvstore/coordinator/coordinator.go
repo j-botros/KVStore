@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+
+	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
 
 // Coordinator serves client requests on a node. Keys in a shard this node
@@ -101,6 +103,21 @@ func (c *Coordinator) RecoverIfNeeded(ctx context.Context) error {
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// Stats returns the storage metrics of every local shard added together.
+func (c *Coordinator) Stats() storageengine.StorageEngineStats {
+	var total storageengine.StorageEngineStats
+	for _, s := range c.shards {
+		st := s.engine.Stats()
+		total.MemtableSizeBytes += st.MemtableSizeBytes
+		total.WalSizeBytes += st.WalSizeBytes
+		total.SstableDiskUsageBytes += st.SstableDiskUsageBytes
+		total.KeysTotal += st.KeysTotal
+		total.CompactionRunsTotal += st.CompactionRunsTotal
+		total.FlushRunsTotal += st.FlushRunsTotal
+	}
+	return total
 }
 
 // NodeClient abstracts communication with a remote KVStore node.
