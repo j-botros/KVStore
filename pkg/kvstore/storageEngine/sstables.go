@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1380,7 +1380,7 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 
 			s, err := replaySst(fpath, crcTable)
 			if isCorrupt(err) {
-				log.Printf("rebuildSstables: %v", err)
+				slog.Error("an SSTable is corrupt", "file", fpath, "error", err)
 				if s, err = salvageSst(fpath, crcTable); s == nil && err == nil {
 					continue // nothing in it was readable
 				}
@@ -1411,7 +1411,7 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 	// loss is still known after the next manifest no longer lists the file.
 	for f := range listed {
 		fpath := filepath.Join(sstLevelDir(dir, f.Level), fmt.Sprintf("%d.sst", f.Filenum))
-		log.Printf("rebuildSstables: %s is missing", fpath)
+		slog.Error("an SSTable is missing", "file", fpath)
 		if err := os.MkdirAll(filepath.Dir(fpath), 0755); err != nil {
 			return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
 		}

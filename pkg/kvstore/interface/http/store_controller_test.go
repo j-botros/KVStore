@@ -17,6 +17,9 @@ import (
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 /* ====================================================================================
@@ -611,5 +614,44 @@ func TestHTTP_UnavailableIs503(t *testing.T) {
 		h := newServer(t, srvOpts{leaderClient: leader})
 		wantStatus(t, do(t, h, "POST", "/kv", putJSON("k", "v")), 503, "POST")
 		wantStatus(t, do(t, h, "DELETE", "/kv/k", ""), 503, "DELETE")
+	}
+}
+
+type fakeReplication struct{}
+
+func (fakeReplication) ReplicationStatus() []coordinator.ShardStatus {
+	return []coordinator.ShardStatus{{ShardID: "s1", Ready: true, Lag: 2, Pending: map[string]int{"n1": 5}}}
+}
+
+func TestMetrics_Replication(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(replicationCollector{fakeReplication{}})
+	rec := httptest.NewRecorder()
+	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	for _, want := range []string{
+		`kv_shard_ready{shard="s1"} 1`,
+		`kv_replication_lag_entries{shard="s1"} 2`,
+		`kv_replication_pending_entries{follower="n1",shard="s1"} 5`,
+	} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("metrics lack %q:\n%s", want, rec.Body)
+		}
+	}
+}
+
+func TestMetrics_SizesAndDiskUsage(t *testing.T) {
+	h := useMetricsEngine(t)
+	wantStatus(t, do(t, h, "POST", "/kv", putJSON("size-key", "12345")), 200, "POST")
+	body := do(t, h, "GET", "/metrics", "").Body.String()
+	for _, name := range []string{"kv_key_size_bytes_count", "kv_value_size_bytes_sum", "kv_disk_usage_bytes", "kv_data_bytes"} {
+		line := ""
+		for _, l := range strings.Split(body, "\n") {
+			if strings.HasPrefix(l, name+" ") {
+				line = l
+			}
+		}
+		if line == "" || strings.HasSuffix(line, " 0") {
+			t.Errorf("metric %s = %q, want a value above 0", name, line)
+		}
 	}
 }

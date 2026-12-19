@@ -276,3 +276,28 @@ func checkModel(t *testing.T, prefix string, n *node, count int, format string, 
 		t.Errorf("%s%d/%d keys wrong on %s (got vs want):\n  %s", tag(prefix), nBad, count, n.id, strings.Join(bad, "\n  "))
 	}
 }
+
+// Everything a healthy node logs must be one JSON object per line that names the node.
+func TestI2_LogsAreJSON(t *testing.T) {
+	requireBoot(t)
+	c := newCluster(t, topoOneNode(), defaultOpts())
+	c.startAll()
+	n := c.nodes[0]
+	n.mustPut(t, "", "k", "v")
+	lines := 0
+	for _, l := range strings.Split(n.logs(), "\n") {
+		if l == "" || strings.HasPrefix(l, "=====") { // the harness marks each start
+			continue
+		}
+		lines++
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(l), &rec); err != nil {
+			t.Errorf("log line is not JSON: %s", l)
+		} else if rec["msg"] == "" || rec["level"] == nil || rec["time"] == nil || rec["node"] != n.id {
+			t.Errorf("log line lacks msg, level, time or node: %s", l)
+		}
+	}
+	if lines == 0 {
+		t.Error("the node logged nothing")
+	}
+}

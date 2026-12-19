@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 
+	coordinator "kvstore/pkg/kvstore/coordinator"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -15,6 +16,47 @@ type StatsSource interface {
 	Stats() storageengine.StorageEngineStats
 }
 
+// ReplicationSource reports the replication state of a node's shards. A
+// StatsSource that implements it gets replication metrics as well.
+type ReplicationSource interface {
+	ReplicationStatus() []coordinator.ShardStatus
+}
+
+// replicationCollector reads the replication state on every scrape.
+type replicationCollector struct{ source ReplicationSource }
+
+var (
+	shardReadyDesc = prometheus.NewDesc("kv_shard_ready",
+		"1 if this node serves client requests for the shard, 0 while it recovers.", []string{"shard"}, nil)
+	replicationLagDesc = prometheus.NewDesc("kv_replication_lag_entries",
+		"Writes this node's copy of the shard is behind the leader, as last seen by this node.", []string{"shard"}, nil)
+	replicationPendingDesc = prometheus.NewDesc("kv_replication_pending_entries",
+		"Writes queued on the leader that the follower has not confirmed.", []string{"shard", "follower"}, nil)
+)
+
+func (c replicationCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- shardReadyDesc
+	ch <- replicationLagDesc
+	ch <- replicationPendingDesc
+}
+
+func (c replicationCollector) Collect(ch chan<- prometheus.Metric) {
+	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
+		ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...)
+	}
+	for _, s := range c.source.ReplicationStatus() {
+		ready := 0.0
+		if s.Ready {
+			ready = 1
+		}
+		gauge(shardReadyDesc, ready, s.ShardID)
+		gauge(replicationLagDesc, float64(s.Lag), s.ShardID)
+		for follower, n := range s.Pending {
+			gauge(replicationPendingDesc, float64(n), s.ShardID, follower)
+		}
+	}
+}
+
 type MonitoringController struct {
 	source StatsSource
 
@@ -23,6 +65,8 @@ type MonitoringController struct {
 	walSizeBytes      prometheus.Gauge
 	sstableDiskUsage  prometheus.Gauge
 	memtableSizeBytes prometheus.Gauge
+	diskUsageBytes    prometheus.Gauge
+	dataBytes         prometheus.Gauge
 }
 
 var (
@@ -41,6 +85,16 @@ var (
 	})
 
 	// --- Histograms ---
+	KeySizeBytes = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "kv_key_size_bytes",
+		Help:    "Size of the keys in successful PUT requests.",
+		Buckets: prometheus.ExponentialBuckets(8, 4, 6), // 8 B to 8 KiB
+	})
+	ValueSizeBytes = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "kv_value_size_bytes",
+		Help:    "Size of the values in successful PUT requests.",
+		Buckets: prometheus.ExponentialBuckets(16, 4, 11), // 16 B to 16 MiB
+	})
 	GetLatencyMs = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name:    "kv_get_latency_ms",
 		Help:    "Latency of GET requests in milliseconds.",
@@ -77,6 +131,17 @@ func NewMonitoringController(source StatsSource) *MonitoringController {
 			Name: "kv_memtable_size_bytes",
 			Help: "Current size in bytes of the active memtable (including immutables).",
 		}),
+		diskUsageBytes: promauto.NewGauge(prometheus.GaugeOpts{
+			Name: "kv_disk_usage_bytes",
+			Help: "Total size in bytes of all files in the data directories.",
+		}),
+		dataBytes: promauto.NewGauge(prometheus.GaugeOpts{
+			Name: "kv_data_bytes",
+			Help: "Total size in bytes of all live keys and values.",
+		}),
+	}
+	if rs, ok := source.(ReplicationSource); ok {
+		prometheus.MustRegister(replicationCollector{rs})
 	}
 
 	// Register storage-layer counters using CounterFunc to dynamically read from the source
@@ -119,4 +184,6 @@ func (mc *MonitoringController) refreshGauges() {
 	mc.walSizeBytes.Set(float64(stats.WalSizeBytes))
 	mc.sstableDiskUsage.Set(float64(stats.SstableDiskUsageBytes))
 	mc.memtableSizeBytes.Set(float64(stats.MemtableSizeBytes))
+	mc.diskUsageBytes.Set(float64(stats.DiskUsageBytes))
+	mc.dataBytes.Set(float64(stats.DataBytes))
 }

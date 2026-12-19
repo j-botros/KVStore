@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -69,7 +69,7 @@ func salvageSst(fpath string, crcTable *crc32.Table) (*sst, error) {
 		}
 	}
 
-	log.Printf("salvageSst: recovered %d entries from %s", cw.numKeys, corrupt)
+	slog.Warn("salvaged a corrupt SSTable", "file", corrupt, "entries", cw.numKeys)
 	if cw.numKeys == 0 {
 		cw.abort()
 		return nil, nil

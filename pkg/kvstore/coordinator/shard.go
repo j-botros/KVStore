@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +24,7 @@ type ShardConfig struct {
 	Engine       *storageengine.StorageEngine // holds only this shard's data
 	LeaderClient NodeClient                   // the shard's leader; set only on followers
 	Followers    []NodeClient                 // the shard's followers; set only on the leader
+	FollowerIDs  []string                     // their node IDs, for metrics and logs
 }
 
 // Shard is this node's copy of one shard: its data, its role and its peers.
@@ -38,11 +40,13 @@ type Shard struct {
 	leaderClient NodeClient
 	followers    []NodeClient
 	replicators  []*replicator // one per follower
+	log          *slog.Logger
 
 	writeMu    sync.Mutex                    // keeps the engine and the replication queues in the same order
 	recovering bool                          // local data is being replaced; guarded by writeMu
 	snapshot   *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
 
+	leaderSeq   atomic.Uint64  // newest sequence number seen from the leader, for metrics
 	waiting     atomic.Bool    // client requests are refused until the data is usable
 	recoverMu   sync.Mutex     // held during a recovery, so only one runs at a time
 	lastChecked Position       // at the previous recovery check; guarded by recoverMu
@@ -65,11 +69,16 @@ func NewShard(cfg ShardConfig) *Shard {
 		engine:       cfg.Engine,
 		leaderClient: cfg.LeaderClient,
 		checkDelay:   followerCheckDelay,
+		log:          slog.With("shard", cfg.ID),
 		followers:    cfg.Followers,
 	}
 	s.ctx, s.close = context.WithCancel(context.Background())
-	for _, f := range cfg.Followers {
-		s.replicators = append(s.replicators, newReplicator(s.ctx, s.id, f))
+	for i, f := range cfg.Followers {
+		id := fmt.Sprint(i)
+		if i < len(cfg.FollowerIDs) {
+			id = cfg.FollowerIDs[i]
+		}
+		s.replicators = append(s.replicators, newReplicator(s.ctx, s.id, id, f))
 	}
 	return s
 }
@@ -187,6 +196,7 @@ func (s *Shard) ReplicateEntry(entry LogEntry) error {
 
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
+	s.leaderSeq.Store(max(s.leaderSeq.Load(), entry.SeqNum))
 	if s.recovering {
 		return ErrRecovering
 	}

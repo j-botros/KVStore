@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	coordinator "kvstore/pkg/kvstore/coordinator"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -54,7 +54,7 @@ func writeError(w http.ResponseWriter, err error, fallback string) {
 			return
 		}
 	}
-	log.Printf("%s: %v", fallback, err)
+	slog.Error(fallback, "error", err)
 	http.Error(w, fallback, http.StatusInternalServerError)
 }
 
@@ -125,6 +125,8 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err, "failed to put key-value")
 		return
 	}
+	KeySizeBytes.Observe(float64(len(body.Key)))
+	ValueSizeBytes.Observe(float64(len(body.Value)))
 
 	w.WriteHeader(http.StatusOK)
 }

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"log"
 	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
@@ -169,7 +168,7 @@ var errIncompleteDelta = errors.New("the missing entries do not add up to the do
 func (s *Shard) syncFrom(ctx context.Context, peer NodeClient, from Position, newTerm string) error {
 	err := s.receive(ctx, peer, from, newTerm)
 	if errors.Is(err, errIncompleteDelta) {
-		log.Printf("shard %s: %v; requesting a full copy", s.id, err)
+		s.log.Warn("delta recovery failed; requesting a full copy", "error", err)
 		err = s.receive(ctx, peer, Position{}, newTerm)
 	}
 	return err
@@ -289,14 +288,14 @@ func (s *Shard) maintain() {
 		}
 
 		if err != nil && err.Error() != lastErr { // log once per problem, not per attempt
-			log.Printf("shard %s: recovery will be retried: %v", s.id, err)
+			s.log.Warn("recovery will be retried", "error", err)
 			lastErr = err.Error()
 		} else if err == nil {
 			lastErr = ""
 		}
 		if s.waiting.Load() && (err == nil || s.canServeStale()) {
 			s.waiting.Store(false)
-			log.Printf("shard %s: ready at seq=%d", s.id, s.GetSeqNum())
+			s.log.Info("shard is ready", "seq", s.GetSeqNum())
 		}
 		if err == nil && s.isLeader {
 			return // from here on the leader's own data is the reference
@@ -333,7 +332,7 @@ func (s *Shard) catchUpLater() {
 		ctx, cancel := context.WithTimeout(s.ctx, catchUpTimeout)
 		defer cancel()
 		if err := s.RecoverIfNeeded(ctx); err != nil {
-			log.Printf("shard %s: catching up with the leader failed: %v", s.id, err)
+			s.log.Warn("catching up with the leader failed", "error", err)
 		}
 	}()
 }
@@ -416,12 +415,12 @@ func (s *Shard) recoverLeader(ctx context.Context, needAll bool) error {
 	if answers < len(s.followers) || newTerm == "" {
 		newTerm = nextTerm(newestTerm)
 	}
-	log.Printf("shard %s: leader has incomplete data (seq=%d damaged=%v); recovering from the follower at seq=%d",
-		s.id, mine.SeqNum, damaged, bestPos.SeqNum)
+	s.log.Info("leader has incomplete data; recovering from a follower",
+		"seq", mine.SeqNum, "damaged", damaged, "follower_seq", bestPos.SeqNum)
 	if err := s.syncFrom(ctx, best, Position{}, newTerm); err != nil {
 		return fmt.Errorf("leader recovery from a follower failed: %w", err)
 	}
-	log.Printf("shard %s: leader recovered up to seq=%d", s.id, s.GetSeqNum())
+	s.log.Info("leader recovered", "seq", s.GetSeqNum())
 	return nil
 }
 
@@ -433,6 +432,7 @@ func (s *Shard) recoverFollower(ctx context.Context, onlyIfStuck bool) error {
 	if err != nil {
 		return fmt.Errorf("ask the leader for its position: %w", err)
 	}
+	s.leaderSeq.Store(leader.SeqNum)
 	mine, damaged := s.position(), s.engine.Damaged()
 	progressed := mine != s.lastChecked
 	s.lastChecked = mine
@@ -443,18 +443,18 @@ func (s *Shard) recoverFollower(ctx context.Context, onlyIfStuck bool) error {
 	if leader.SeqNum == 0 && mine.SeqNum > 0 {
 		// Never throw data away for nothing.
 		if progressed {
-			log.Printf("shard %s: the leader is empty; keeping local data up to seq=%d", s.id, mine.SeqNum)
+			s.log.Warn("the leader is empty; keeping local data", "seq", mine.SeqNum)
 		}
 		return nil
 	}
 
-	log.Printf("shard %s: follower is out of date (seq=%d term=%q damaged=%v; leader seq=%d term=%q); recovering",
-		s.id, mine.SeqNum, mine.Term, damaged, leader.SeqNum, leader.Term)
+	s.log.Info("follower is out of date; recovering from the leader", "seq", mine.SeqNum, "term", mine.Term,
+		"damaged", damaged, "leader_seq", leader.SeqNum, "leader_term", leader.Term)
 	// A damaged follower has no term here, so it gets a full copy.
 	if err := s.syncFrom(ctx, s.leaderClient, mine, ""); err != nil {
 		return fmt.Errorf("recover from the leader: %w", err)
 	}
-	log.Printf("shard %s: follower recovered up to seq=%d", s.id, s.GetSeqNum())
+	s.log.Info("follower recovered", "seq", s.GetSeqNum())
 	return nil
 }
 

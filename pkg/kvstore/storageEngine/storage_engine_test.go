@@ -1675,6 +1675,7 @@ func TestEngine_AutoFlush_NoDuplicateFlushes_Stress(t *testing.T) {
 	const memCap = 200
 	setupTestDir(t)
 	e := newStorageEngine("data", memCap, defaultSstCapacity, 1<<40, 10) // compaction effectively off
+	t.Cleanup(e.Close)
 	var wg sync.WaitGroup
 	for g := 0; g < 4; g++ {
 		wg.Add(1)

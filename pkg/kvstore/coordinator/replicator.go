@@ -2,7 +2,7 @@ package coordinator
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -22,9 +22,10 @@ const (
 // time. An entry is retried until the follower has it, so a follower that was
 // down receives what it missed once it returns.
 type replicator struct {
-	shardID  string
-	follower NodeClient
-	ctx      context.Context // ends when the shard closes
+	shardID    string
+	followerID string
+	follower   NodeClient
+	ctx        context.Context // ends when the shard closes
 
 	mu          sync.Mutex
 	queue       []LogEntry
@@ -32,8 +33,8 @@ type replicator struct {
 	running     bool // a goroutine is draining the queue
 }
 
-func newReplicator(ctx context.Context, shardID string, follower NodeClient) *replicator {
-	return &replicator{ctx: ctx, shardID: shardID, follower: follower}
+func newReplicator(ctx context.Context, shardID, followerID string, follower NodeClient) *replicator {
+	return &replicator{ctx: ctx, shardID: shardID, followerID: followerID, follower: follower}
 }
 
 // enqueue adds an entry without waiting for it to be sent. Entries must be added
@@ -93,14 +94,14 @@ func (r *replicator) drain() {
 		cancel()
 		if err == nil {
 			if failures > 0 {
-				log.Printf("shard %s: replication resumed at seq=%d after %d failed attempts", r.shardID, e.SeqNum, failures)
+				slog.Info("replication resumed", "shard", r.shardID, "follower", r.followerID, "seq", e.SeqNum, "failed_attempts", failures)
 			}
 			failures = 0
 			r.sent(e.SeqNum)
 			continue
 		}
 		if failures == 0 { // log once per outage, not once per attempt
-			log.Printf("shard %s: replication failed at seq=%d, retrying: %v", r.shardID, e.SeqNum, err)
+			slog.Warn("replication failed; retrying", "shard", r.shardID, "follower", r.followerID, "seq", e.SeqNum, "error", err)
 		}
 		delay := min(minRetryDelay<<min(failures, 5), maxRetryDelay)
 		failures++

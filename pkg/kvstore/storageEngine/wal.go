@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -180,7 +180,7 @@ func replayWal(dir string, logNumber uint64, maxSeqFromSsts uint64, crcTable *cr
 		if err == ErrEntryNotFound {
 			break // clean EOF
 		} else if err != nil {
-			log.Printf("replayWal %d: discarding %d unreadable bytes at offset %d: %v", logNumber, fi.Size()-offset, offset, err)
+			slog.Warn("discarding the unreadable end of a WAL", "dir", dir, "wal", logNumber, "offset", offset, "bytes", fi.Size()-offset, "error", err)
 			if err := cutWalTail(fpath, offset); err != nil {
 				return nil, fmt.Errorf("replayWal %d: %w", logNumber, err)
 			}

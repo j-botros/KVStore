@@ -1,8 +1,9 @@
 package kvstore
 
 import (
+	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 
@@ -24,6 +25,7 @@ func NewKVStore(storeCtrl *ctrl.StoreController, monitoringCtrl *ctrl.Monitoring
 		storeCtrl:      storeCtrl,
 		monitoringCtrl: monitoringCtrl,
 		grpcServer:     grpcServer,
+		nodeId:         nodeId,
 	}
 }
 
@@ -40,9 +42,9 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
 
 	go func() {
-		log.Printf("gRPC server listening on :%d", grpcPort)
+		slog.Info("gRPC server listening", "port", grpcPort)
 		if err := grpcServer.Serve(lis); err != nil {
-			log.Printf("gRPC server error: %v", err)
+			slog.Error("gRPC server failed", "error", err)
 		}
 	}()
 
@@ -60,20 +62,21 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		w.Write([]byte(`{
+		json.NewEncoder(w).Encode(map[string]any{
 			"service": "kvstore",
-			"status": "running",
-			"node_id": "` + kvstore.nodeId + `",
-			"endpoints": {
-				"GET /kv/{key}": "retrieve value",
-				"POST /kv": "set key/value (JSON body: {\"key\": ..., \"value\": ...})",
-				"DELETE /kv/{key}": "delete key"
-			}
-		}`))
+			"status":  "running",
+			"node_id": kvstore.nodeId,
+			"endpoints": map[string]string{
+				"GET /kv/{key}":    "retrieve value",
+				"POST /kv":         `set key/value (JSON body: {"key": ..., "value": ...})`,
+				"DELETE /kv/{key}": "delete key",
+				"GET /metrics":     "Prometheus metrics",
+			},
+		})
 	})
 
 	// 3. Start the blocking HTTP server
 	addr := fmt.Sprintf(":%d", httpPort)
-	log.Printf("HTTP server listening on %s", addr)
+	slog.Info("HTTP server listening", "port", httpPort)
 	return http.ListenAndServe(addr, mux)
 }
