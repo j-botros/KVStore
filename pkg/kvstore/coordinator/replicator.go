@@ -2,7 +2,7 @@ package coordinator
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -94,14 +94,14 @@ func (r *replicator) drain() {
 		cancel()
 		if err == nil {
 			if failures > 0 {
-				log.Printf("shard %s: replication resumed at seq=%d after %d failed attempts", r.shardID, e.SeqNum, failures)
+				slog.Info("replication resumed", "shard", r.shardID, "follower", r.followerID, "seq", e.SeqNum, "failed_attempts", failures)
 			}
 			failures = 0
 			r.sent(e.SeqNum)
 			continue
 		}
 		if failures == 0 { // log once per outage, not once per attempt
-			log.Printf("shard %s: replication failed at seq=%d, retrying: %v", r.shardID, e.SeqNum, err)
+			slog.Warn("replication failed; retrying", "shard", r.shardID, "follower", r.followerID, "seq", e.SeqNum, "error", err)
 		}
 		delay := min(minRetryDelay<<min(failures, 5), maxRetryDelay)
 		failures++

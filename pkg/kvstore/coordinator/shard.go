@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,7 @@ type Shard struct {
 	leaderClient NodeClient
 	followers    []NodeClient
 	replicators  []*replicator // one per follower
+	log          *slog.Logger
 
 	writeMu    sync.Mutex                    // keeps the engine and the replication queues in the same order
 	recovering bool                          // local data is being replaced; guarded by writeMu
@@ -67,6 +69,7 @@ func NewShard(cfg ShardConfig) *Shard {
 		engine:       cfg.Engine,
 		leaderClient: cfg.LeaderClient,
 		checkDelay:   followerCheckDelay,
+		log:          slog.With("shard", cfg.ID),
 		followers:    cfg.Followers,
 	}
 	s.ctx, s.close = context.WithCancel(context.Background())

@@ -3,7 +3,7 @@ package storageengine
 import (
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 )
@@ -41,7 +41,7 @@ func readManifest(dir string) (*manifest, error) {
 	var m manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		path := filepath.Join(dir, manifestName)
-		log.Printf("readManifest: %s is corrupt, using every SSTable found: %v", path, err)
+		slog.Error("the manifest is corrupt; using every SSTable found", "file", path, "error", err)
 		return nil, os.Rename(path, path+corruptSuffix)
 	}
 	return &m, nil

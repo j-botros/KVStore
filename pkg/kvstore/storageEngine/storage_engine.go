@@ -3,7 +3,7 @@ package storageengine
 import (
 	"fmt"
 	"hash/crc32"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -512,7 +512,7 @@ func (e *StorageEngine) flushImmutables() error {
 		e.mu.Unlock()
 
 		if err := e.flushMemlog(fileNum, ml); err != nil {
-			log.Printf("flush error: failed to write SSTable for filenum %d: %v", fileNum, err)
+			slog.Error("flush failed", "dir", e.dir, "sstable", fileNum, "error", err)
 			return err
 		}
 	}
@@ -543,6 +543,7 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 	_ = os.Remove(ml.wal.path())
 
 	e.flushRuns.Add(1)
+	slog.Info("flush finished", "dir", e.dir, "sstable", fileNum, "keys", ml.memtable.numKeys, "bytes", ml.memtable.sizeBytes)
 
 	// Step 5: Compact in the background if a level is now over capacity
 	e.background(e.compactLevels)
@@ -559,7 +560,7 @@ func (e *StorageEngine) compactLevels() {
 		}
 		ran, err := e.tryCompact(src)
 		if err != nil {
-			log.Printf("compaction error: level %d, filenum %d: %v", src.level, src.filenum, err)
+			slog.Error("compaction failed", "dir", e.dir, "level", src.level, "sstable", src.filenum, "error", err)
 			return // retried after the next flush
 		}
 		if !ran {
@@ -742,6 +743,7 @@ func (e *StorageEngine) mergeDown(srcSst *sst) error {
 	}
 
 	e.compactionRuns.Add(1)
+	slog.Info("compaction finished", "dir", e.dir, "from_level", lvlIdx, "inputs", len(allOld), "outputs", len(newSsts))
 
 	return nil
 }

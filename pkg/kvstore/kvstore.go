@@ -2,7 +2,7 @@ package kvstore
 
 import (
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 
@@ -40,9 +40,9 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
 
 	go func() {
-		log.Printf("gRPC server listening on :%d", grpcPort)
+		slog.Info("gRPC server listening", "port", grpcPort)
 		if err := grpcServer.Serve(lis); err != nil {
-			log.Printf("gRPC server error: %v", err)
+			slog.Error("gRPC server failed", "error", err)
 		}
 	}()
 
@@ -74,6 +74,6 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 
 	// 3. Start the blocking HTTP server
 	addr := fmt.Sprintf(":%d", httpPort)
-	log.Printf("HTTP server listening on %s", addr)
+	slog.Info("HTTP server listening", "port", httpPort)
 	return http.ListenAndServe(addr, mux)
 }

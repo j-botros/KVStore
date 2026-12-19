@@ -8,7 +8,7 @@ import (
 	grpcInterface "kvstore/pkg/kvstore/interface/grpc"
 	ctrl "kvstore/pkg/kvstore/interface/http"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
-	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,23 +19,24 @@ import (
 const maxStartupWait = 12 * time.Second
 
 func main() {
-	// Configure logging
-	log.SetOutput(os.Stdout)
+	// Log one JSON object per line to standard output
+	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 
 	// Read the config file
 	configFile, err := os.ReadFile("config.yaml")
 	if err != nil {
-		log.Fatalf("Failed to read config.yaml: %v", err)
+		fatal("Failed to read config.yaml", err)
 	}
 
 	config, err := loadConfig(configFile)
 	if err != nil {
-		log.Fatalf("%v", err)
+		fatal("Startup failed", err)
 	}
+	slog.SetDefault(slog.With("node", config.Server.NodeId))
 
 	coord, err := buildCoordinator(config)
 	if err != nil {
-		log.Fatalf("%v", err)
+		fatal("Startup failed", err)
 	}
 
 	// Build HTTP handler timeouts from config, falling back to safe defaults if
@@ -75,13 +76,18 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), maxStartupWait)
 		defer cancel()
 		if err := coord.WaitReady(ctx); err != nil {
-			log.Printf("Warning: serving clients before recovery is complete: %v", err)
+			slog.Warn("serving clients before recovery is complete", "error", err)
 		}
 	}
 	err = kvstore.Start(config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
 	if err != nil {
-		log.Fatalf("Server failed to start: %v", err)
+		fatal("Server failed to start", err)
 	}
+}
+
+func fatal(msg string, err error) {
+	slog.Error(msg, "error", err)
+	os.Exit(1)
 }
 
 // buildCoordinator opens one storage engine per shard this node replicates and
@@ -141,7 +147,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 			sc.LeaderClient = peers[s.Leader].ForShard(s.Id)
 		}
 		shards = append(shards, coordinator.NewShard(sc))
-		log.Printf("Opened shard %s [%q, %q) as %s", s.Id, s.StartKey, s.EndKey, role)
+		slog.Info("opened shard", "shard", s.Id, "start_key", s.StartKey, "end_key", s.EndKey, "role", role)
 	}
 
 	var remote []coordinator.ShardNodeConfig

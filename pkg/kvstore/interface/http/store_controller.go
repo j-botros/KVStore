@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	coordinator "kvstore/pkg/kvstore/coordinator"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -54,7 +54,7 @@ func writeError(w http.ResponseWriter, err error, fallback string) {
 			return
 		}
 	}
-	log.Printf("%s: %v", fallback, err)
+	slog.Error(fallback, "error", err)
 	http.Error(w, fallback, http.StatusInternalServerError)
 }
 
