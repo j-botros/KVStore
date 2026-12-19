@@ -1013,8 +1013,8 @@ func TestOpenStorageEngine_NoDataDir_FreshEngine(t *testing.T) {
 	if e.active == nil {
 		t.Fatal("active memlog is nil")
 	}
-	if e.nextSeq != 0 {
-		t.Errorf("nextSeq = %d, want 0 on fresh engine", e.nextSeq)
+	if e.nextSeq != 1 {
+		t.Errorf("nextSeq = %d, want 1 on fresh engine", e.nextSeq)
 	}
 	if _, err := e.Get("any"); err != ErrKeyNotFound {
 		t.Errorf("Get(\"any\") = %v, want ErrKeyNotFound", err)

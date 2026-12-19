@@ -172,12 +172,17 @@ func replayWal(dir string, logNumber uint64, maxSeqFromSsts uint64, crcTable *cr
 		if err == ErrEntryNotFound {
 			break // clean EOF
 		} else if err != nil {
-			log.Printf("replayWal %d: stopping replay at offset %d due to error: %v", logNumber, offset, err)
+			log.Printf("replayWal %d: discarding %d unreadable bytes at offset %d: %v", logNumber, fi.Size()-offset, offset, err)
+			if err := cutWalTail(fpath, offset); err != nil {
+				return nil, fmt.Errorf("replayWal %d: %w", logNumber, err)
+			}
 			break
 		}
 
-		// Skip entries already persisted in SSTs.
-		if e.seq <= maxSeqFromSsts {
+		// Skip entries already persisted in SSTs. Sequence numbers start at 1, so
+		// 0 means there are no SSTs; engines written before that rule may hold an
+		// entry with seq 0, which must be kept.
+		if maxSeqFromSsts > 0 && e.seq <= maxSeqFromSsts {
 			continue
 		}
 
@@ -193,4 +198,42 @@ func replayWal(dir string, logNumber uint64, maxSeqFromSsts uint64, crcTable *cr
 	}
 
 	return ml, nil
+}
+
+// corruptSuffix marks files set aside because they could not be read.
+const corruptSuffix = ".corrupt"
+
+// cutWalTail moves everything from offset on out of a WAL and into a .corrupt
+// file next to it. The WAL must end at its last good entry: replay stops at the
+// first bad one, so anything appended after it would be lost on the next restart.
+func cutWalTail(fpath string, offset int64) error {
+	data, err := os.ReadFile(fpath)
+	if err != nil {
+		return err
+	}
+	if err := writeFileSync(fpath+corruptSuffix, data[offset:]); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(fpath, os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(offset); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// writeFileSync writes a file and flushes it to disk.
+func writeFileSync(path string, data []byte) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	return f.Sync()
 }

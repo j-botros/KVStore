@@ -13,7 +13,7 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 2. Storage engine durability — `feature/2-engine-durability`
 - [x] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)
-- [ ] 2.2 WAL replay keeps the first write and cuts off a torn tail (B-I18)
+- [x] 2.2 WAL replay keeps the first write and cuts off a torn tail (B-I18)
 - [ ] 2.3 Flushes are serialized and resume after a restart (B-10a, B-14)
 - [ ] 2.4 Compaction keeps newest data, drops no entries and emits no empty files (B-2, B-10b, B-10c, B-I17)
 - [ ] 2.5 Manifest plus temp files make flush and compaction crash-safe

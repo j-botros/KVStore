@@ -69,7 +69,7 @@ func newStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capa
 		crcTable:    crcTable,
 
 		nextFileNumber: nextFileNumber,
-		nextSeq:        0,
+		nextSeq:        1, // 0 means "nothing written yet"
 
 		active:     ml,
 		immutables: make([]*memlog, 0),

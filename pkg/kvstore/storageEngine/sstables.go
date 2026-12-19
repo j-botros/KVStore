@@ -1375,6 +1375,12 @@ type entry struct {
 	value     []byte
 }
 
+// remaining returns the number of unread bytes in r.
+func remaining(r *io.SectionReader) int64 {
+	pos, _ := r.Seek(0, io.SeekCurrent)
+	return r.Size() - pos
+}
+
 // readEntry parses a single key-value entry from a section of a file.
 //
 // Parameters:
@@ -1428,6 +1434,10 @@ func readEntry(r *io.SectionReader, crcTable *crc32.Table) (*entry, error) {
 		return nil, err
 	}
 
+	if int64(keyLength) > remaining(r) {
+		return nil, io.ErrUnexpectedEOF // corrupt length; do not allocate for it
+	}
+
 	err = binary.Write(buf, binary.LittleEndian, keyLength)
 	if err != nil {
 		return nil, err
@@ -1448,6 +1458,10 @@ func readEntry(r *io.SectionReader, crcTable *crc32.Table) (*entry, error) {
 	err = binary.Read(r, binary.LittleEndian, &valLength)
 	if err != nil {
 		return nil, err
+	}
+
+	if int64(valLength) > remaining(r) {
+		return nil, io.ErrUnexpectedEOF // corrupt length; do not allocate for it
 	}
 
 	err = binary.Write(buf, binary.LittleEndian, valLength)
