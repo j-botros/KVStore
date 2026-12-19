@@ -167,6 +167,7 @@ func newTestEngineWithCapacity(t *testing.T, sstCap uint64) *StorageEngine {
 
 	// Use newStorageEngine to ensure directories are created properly
 	engine := newStorageEngine("data", defaultSstCapacity, sstCap, 4096, 10)
+	t.Cleanup(engine.Close) // before the working directory changes back
 
 	// Set custom properties required by tests
 	engine.memCapacity = defaultSstCapacity // large enough to never auto-flush in non-flush tests
@@ -183,6 +184,7 @@ func newTestEngineWithMemCapacity(t *testing.T, memCap uint64) *StorageEngine {
 
 	// Use newStorageEngine to ensure directories are created properly
 	engine := newStorageEngine("data", memCap, defaultSstCapacity, 4096, 10)
+	t.Cleanup(engine.Close) // before the working directory changes back
 
 	// Set custom properties required by tests
 	engine.nextSeq = 1 // Tests expect nextSeq to start at 1

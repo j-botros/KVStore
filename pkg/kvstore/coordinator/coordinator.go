@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
@@ -65,6 +66,9 @@ func (c *Coordinator) Get(ctx context.Context, key string) ([]byte, error) {
 
 // Put writes a key-value pair through the leader of the key's shard.
 func (c *Coordinator) Put(ctx context.Context, key string, value []byte) error {
+	if len(key)+len(value) > MaxEntryBytes {
+		return ErrTooLarge
+	}
 	if s := c.shardFor(key); s != nil {
 		return s.Put(ctx, key, value)
 	}
@@ -85,6 +89,35 @@ func (c *Coordinator) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	return leader.ForwardDelete(ctx, key)
+}
+
+// Start recovers every local shard in the background and keeps followers up to
+// date. This node's gRPC server must already be running.
+func (c *Coordinator) Start() {
+	for _, s := range c.shards {
+		s.Start()
+	}
+}
+
+// WaitReady waits until every local shard serves requests, or until ctx ends.
+func (c *Coordinator) WaitReady(ctx context.Context) error {
+	for _, s := range c.shards {
+		for !s.Ready() {
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-ctx.Done():
+				return fmt.Errorf("shard %s is still recovering: %w", s.id, ctx.Err())
+			}
+		}
+	}
+	return nil
+}
+
+// Close stops all background work of the local shards and closes their engines.
+func (c *Coordinator) Close() {
+	for _, s := range c.shards {
+		s.Close()
+	}
 }
 
 // RecoverIfNeeded recovers every local shard from its peers, in parallel. One
@@ -128,10 +161,9 @@ type NodeClient interface {
 	ForwardPut(ctx context.Context, key string, value []byte) error
 	ForwardDelete(ctx context.Context, key string) error
 	ReplicateEntry(ctx context.Context, entry LogEntry) error
-	GetSeqNum(ctx context.Context) (uint64, error)
-	ReplaySnapshot(
-		ctx context.Context,
-		recoveringSeqNum uint64,
-		onChunk func(donorSeqNum uint64, entries []LogEntry, isLast bool) error,
-	) error
+
+	// Position returns how far the peer's copy of the shard has got.
+	Position(ctx context.Context) (Position, error)
+	// Replay asks the peer for what is missing from a copy at position from.
+	Replay(ctx context.Context, from Position, onChunk func(ReplayChunk) error) error
 }

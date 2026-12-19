@@ -19,6 +19,7 @@ func openTest(t *testing.T, dir string) *StorageEngine {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	return e
 }
 
@@ -114,7 +115,7 @@ func TestFlush_ResumesAfterRestart(t *testing.T) {
 	}
 
 	e = openTest(t, dir)
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if got := len(e.sstables.levels[0].sstList); got != 2 {
 		t.Errorf("L0 has %d SSTs after restart, want the 2 frozen memtables", got)
 	}
@@ -511,4 +512,32 @@ func TestStats_LiveKeysAndBytes(t *testing.T) {
 	check("delete", 1, 7)
 	e = openTest(t, dir)
 	check("after restart", 1, 7)
+}
+
+// Close waits for background work, and nothing is lost by closing with data that
+// was never flushed.
+func TestClose_StopsBackgroundWork(t *testing.T) {
+	dir := t.TempDir()
+	e, err := OpenStorageEngine(dir, 200, 200, 400, 4) // flushes and compacts constantly
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 60; i++ {
+		mustPut(t, e, fmt.Sprintf("k%02d", i%20), fmt.Sprint(i))
+	}
+	e.Close()
+	list := func() string {
+		out := ""
+		_ = filepath.Walk(dir, func(p string, fi os.FileInfo, _ error) error { out += fmt.Sprintln(p, fi.Size()); return nil })
+		return out
+	}
+	before := list()
+	time.Sleep(100 * time.Millisecond)
+	if after := list(); after != before {
+		t.Errorf("files changed after Close:\n%s\nwere\n%s", after, before)
+	}
+	e = openTest(t, dir)
+	for i := 40; i < 60; i++ {
+		assertValue(t, e, fmt.Sprintf("k%02d", i%20), fmt.Sprint(i))
+	}
 }

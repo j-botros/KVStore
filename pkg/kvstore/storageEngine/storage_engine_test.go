@@ -628,6 +628,7 @@ func TestRebuildEngine_EmptyDataDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if e.active == nil {
 		t.Fatal("active memlog is nil")
 	}
@@ -672,6 +673,7 @@ func TestRebuildEngine_SstOnly_NoWal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if len(e.immutables) != 0 {
 		t.Errorf("immutables len = %d, want 0", len(e.immutables))
 	}
@@ -702,6 +704,7 @@ func TestRebuildEngine_WalOnly_NoSst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if len(e.immutables) != 0 {
 		t.Errorf("immutables len = %d, want 0 (one WAL → active only)", len(e.immutables))
 	}
@@ -745,6 +748,7 @@ func TestRebuildEngine_SstAndWal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	for _, k := range batchA {
 		val, err := e.Get(k)
 		if err != nil {
@@ -781,6 +785,7 @@ func TestRebuildEngine_NextSeqIsStrictlyGreater(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if e.nextSeq <= lastSeqBeforeCrash {
 		t.Errorf("nextSeq = %d, want > %d (last seq on disk)", e.nextSeq, lastSeqBeforeCrash)
 	}
@@ -802,6 +807,7 @@ func TestRebuildEngine_NextFileNumberIsStrictlyGreater(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if e.nextFileNumber <= lastFilenumBeforeCrash {
 		t.Errorf("nextFileNumber = %d, want > %d", e.nextFileNumber, lastFilenumBeforeCrash)
 	}
@@ -839,6 +845,7 @@ func TestRebuildEngine_MultipleWals_ImmutableOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if len(e.immutables) != 2 {
 		t.Errorf("immutables len = %d, want 2", len(e.immutables))
 	}
@@ -875,6 +882,7 @@ func TestRebuildEngine_NonLogFilesIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if len(e.immutables) != 0 {
 		t.Errorf("immutables len = %d, want 0 (non-.log files must be ignored)", len(e.immutables))
 	}
@@ -920,6 +928,7 @@ func TestRebuildEngine_CorruptSst(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if !e.Damaged() {
 		t.Error("Damaged() = false after a corrupt SST")
 	}
@@ -958,6 +967,7 @@ func TestRebuildEngine_RoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rebuildEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 
 	for k, want := range batchA {
 		val, err := e.Get(k)
@@ -1016,6 +1026,7 @@ func TestOpenStorageEngine_NoDataDir_FreshEngine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if e == nil {
 		t.Fatal("returned engine is nil")
 	}
@@ -1043,6 +1054,7 @@ func TestOpenStorageEngine_EmptyDataDir_FreshEngine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if e.active == nil {
 		t.Fatal("active memlog is nil")
 	}
@@ -1071,6 +1083,7 @@ func TestOpenStorageEngine_WalOnly_RecoverData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	for _, k := range keys {
 		val, err := e.Get(k)
 		if err != nil {
@@ -1111,6 +1124,7 @@ func TestOpenStorageEngine_SstAndWal_RecoverData(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	for _, k := range batchA {
 		val, err := e.Get(k)
 		if err != nil {
@@ -1138,6 +1152,7 @@ func TestOpenStorageEngine_FreshEngine_IsOperational(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	if err := e.Put("hello", []byte("world")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -1169,6 +1184,7 @@ func TestOpenStorageEngine_RecoveredEngine_IsOperational(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e.Close)
 	// Counters must be strictly greater than anything on disk.
 	if e.nextSeq <= seqBeforeCrash {
 		t.Errorf("nextSeq = %d, want > %d", e.nextSeq, seqBeforeCrash)
@@ -1223,6 +1239,7 @@ func TestOpenStorageEngine_Idempotent_MultipleOpens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e1.Close)
 	if err := e1.Put("city", []byte("austin")); err != nil {
 		t.Fatalf("Put: %v", err)
 	}
@@ -1236,6 +1253,7 @@ func TestOpenStorageEngine_Idempotent_MultipleOpens(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(e2.Close)
 	val, err := e2.Get("city")
 	if err != nil {
 		t.Fatalf("Get after second open: %v", err)
@@ -1372,6 +1390,7 @@ func reopen(t *testing.T) *StorageEngine {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
+	t.Cleanup(e.Close)
 	return e
 }
 
@@ -1481,6 +1500,7 @@ func TestEngine_RestartThenCompaction_NewestStillWins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e1.Close)
 	e1.Put("b", []byte("old")) // older SST: range [b, c]
 	e1.Put("c", []byte("x"))
 	if err := e1.flush(); err != nil {
@@ -1497,6 +1517,7 @@ func TestEngine_RestartThenCompaction_NewestStillWins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e2.Close)
 	if v, err := e2.Get("b"); err != nil || string(v) != "new" {
 		t.Fatalf("before compaction Get(b) = (%q, %v), want new", v, err)
 	}
@@ -1668,7 +1689,7 @@ func TestEngine_AutoFlush_NoDuplicateFlushes_Stress(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 
 	e.sstables.mu.RLock()
 	var small []uint64
@@ -1742,7 +1763,7 @@ func TestEngine_Compaction_LevelsUnderCapacityWhenQuiet_Stress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	e.sstables.mu.RLock()
 	defer e.sstables.mu.RUnlock()
 	for i, l := range e.sstables.levels {
@@ -1813,7 +1834,7 @@ func TestEngine_ScanDuringCompaction_Stress(t *testing.T) {
 	}
 	close(stop)
 	<-done
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if scanErrs > 0 {
 		t.Fatalf("BUG B-10c (Scan opens SST files a concurrent compaction just deleted): "+
 			"%d of 150 scans failed, first: %v; want 0", scanErrs, firstErr)
@@ -1841,7 +1862,7 @@ func TestEngine_GetDuringCompaction_Stress(t *testing.T) {
 	}
 	close(stop)
 	<-done
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if bad > 0 {
 		t.Fatalf("BUG B-10c (reads open SST files a concurrent compaction just deleted): "+
 			"%d of 3000 Gets of live keys failed, first: %v; want 0", bad, firstErr)

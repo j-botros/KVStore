@@ -48,6 +48,9 @@ The orchestrator of the entire system. It ties the WAL, Memtable, and SSTables t
 ### `manifest.go`
 Reads and atomically replaces `manifest.json`.
 
+### `apply.go`, `snapshot.go`, `view.go`
+Used by replication. `Apply` writes entries at given sequence numbers, `NewSnapshot` replaces all data in one step, and `NewView` reads the data as it was at one moment without blocking writes.
+
 ### `corruption.go`
 Recovers the readable entries of corrupt SSTables and reports damage.
 
@@ -110,33 +113,3 @@ go test ./pkg/kvstore/storageEngine -run TestScan_SortedOrder -v -count=1
 ```
 
 Tests that touch disk call `setupTestDir(t)`, which changes the working directory into a temp dir, because they open the engine in a relative `data/` directory. Don't mark those tests `t.Parallel()`.
-
----
-
-## Future TODOs
-
-### Snapshot Isolation for `Scan` (Write-Blocking Issue)
-
-`StorageEngine.Scan()` holds `e.mu.RLock()` for its entire duration to guarantee a
-consistent view of the memtable pointers. Because `Put` and `Delete` take
-`e.mu.Lock()`, **all writes to the node are blocked while a scan is in progress**.
-
-This is significant for the recovery (`Replay`) path: the leader is the most
-up-to-date node and will be the scan donor. Scanning the leader stalls writes for
-the entire shard until the full snapshot transfer completes.
-
-**A production-grade fix: snapshot isolation via an epoch mechanism.**
-
-Instead of holding the read lock for the duration, `Scan` would:
-1. Under a brief lock, take a *snapshot* — copy the current memtable pointer and
-   the list of immutable memtable pointers. Increment an epoch counter.
-2. Release the lock immediately. New writes proceed against the active memtable
-   normally.
-3. Walk the snapshot memtables and SSTables without holding `e.mu`. The snapshot
-   pointers won't change because immutable memtables are never modified in place.
-4. Handle memtables that flush during the scan: a flushed immutable becomes an SST,
-   but both the snapshot pointer and the new SST contain the same data, so the
-   merge iterator can detect and skip the duplicate.
-
-This allows writes to continue uninterrupted during a recovery scan, at the cost
-of more complex iterator bookkeeping.

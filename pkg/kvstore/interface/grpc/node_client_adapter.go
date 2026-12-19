@@ -32,11 +32,27 @@ var _ coordinator.NodeClient = (*NodeClientAdapter)(nil)
 // NewNodeClientAdapter connects node selfID to the node at addr and returns an
 // adapter ready for use.
 func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(addr, DialOptions()...)
 	if err != nil {
 		return nil, err
 	}
 	return &NodeClientAdapter{client: NewKVStoreClient(conn), selfID: selfID}, nil
+}
+
+// maxMessageBytes fits the largest entry on top of an almost full replay batch.
+const maxMessageBytes = coordinator.MaxEntryBytes + 4<<20
+
+// DialOptions returns the options for connections between nodes.
+func DialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes)),
+	}
+}
+
+// ServerOptions returns the matching options for a node's gRPC server.
+func ServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{grpc.MaxRecvMsgSize(maxMessageBytes)}
 }
 
 // ForShard returns an adapter for one shard that shares this one's connection.
@@ -82,14 +98,7 @@ func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error
 
 func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinator.LogEntry) error {
 	ctx = metadata.AppendToOutgoingContext(withShardID(ctx, a.shardID), nodeIDKey, a.selfID)
-	resp, err := a.client.ReplicateEntry(ctx, &ReplicateEntryRequest{
-		Entry: &LogEntry{
-			SeqNum:    entry.SeqNum,
-			Operation: entry.Operation,
-			Key:       entry.Key,
-			Value:     entry.Value,
-		},
-	})
+	resp, err := a.client.ReplicateEntry(ctx, &ReplicateEntryRequest{Entry: toWire(entry)})
 	if err != nil {
 		return err
 	}
@@ -99,51 +108,62 @@ func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinato
 	return nil
 }
 
-func (a *NodeClientAdapter) GetSeqNum(ctx context.Context) (uint64, error) {
-	resp, err := a.client.GetSeqNum(withShardID(ctx, a.shardID), &GetSeqNumRequest{})
+func (a *NodeClientAdapter) Position(ctx context.Context) (coordinator.Position, error) {
+	var header metadata.MD
+	resp, err := a.client.GetSeqNum(withShardID(ctx, a.shardID), &GetSeqNumRequest{}, grpc.Header(&header))
 	if err != nil {
-		return 0, err
+		return coordinator.Position{}, err
 	}
-	return resp.SeqNum, nil
+	return coordinator.Position{Term: first(header, termKey), SeqNum: resp.SeqNum}, nil
 }
 
-func (a *NodeClientAdapter) ReplaySnapshot(
-	ctx context.Context,
-	recoveringSeqNum uint64,
-	onChunk func(donorSeqNum uint64, entries []coordinator.LogEntry, isLast bool) error,
-) error {
-	stream, err := a.client.Replay(withShardID(ctx, a.shardID), &ReplayRequest{RecoveringSeqNum: recoveringSeqNum})
+func (a *NodeClientAdapter) Replay(ctx context.Context, from coordinator.Position, onChunk func(coordinator.ReplayChunk) error) error {
+	// Returning early must end the stream, or the donor would keep it open.
+	ctx, cancel := context.WithCancel(withShardID(ctx, a.shardID))
+	defer cancel()
+
+	ctx = metadata.AppendToOutgoingContext(ctx, termKey, from.Term)
+	stream, err := a.client.Replay(ctx, &ReplayRequest{RecoveringSeqNum: from.SeqNum})
+	if err != nil {
+		return err
+	}
+	header, err := stream.Header()
 	if err != nil {
 		return err
 	}
 
 	for {
-		chunk, err := stream.Recv()
+		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			break
+			return nil
 		}
 		if err != nil {
 			return err
 		}
 
-		entries := make([]coordinator.LogEntry, 0, len(chunk.Entries))
-		for _, e := range chunk.Entries {
-			entries = append(entries, coordinator.LogEntry{
-				SeqNum:    e.SeqNum,
-				Operation: e.Operation,
-				Key:       e.Key,
-				Value:     e.Value,
-			})
+		chunk := coordinator.ReplayChunk{
+			Donor:  coordinator.Position{Term: first(header, termKey), SeqNum: msg.SenderSeqNum},
+			Delta:  first(header, deltaKey) != "",
+			IsLast: msg.IsLast,
 		}
-
-		if err := onChunk(chunk.SenderSeqNum, entries, chunk.IsLast); err != nil {
+		for _, e := range msg.Entries {
+			chunk.Entries = append(chunk.Entries, fromWire(e))
+		}
+		if err := onChunk(chunk); err != nil {
 			return err
 		}
 		if chunk.IsLast {
-			break
+			return nil
 		}
 	}
-	return nil
+}
+
+func toWire(e coordinator.LogEntry) *LogEntry {
+	return &LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
+}
+
+func fromWire(e *LogEntry) coordinator.LogEntry {
+	return coordinator.LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
 }
 
 // isNotFound returns true when the gRPC status code is NotFound.

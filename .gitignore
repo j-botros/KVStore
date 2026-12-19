@@ -34,3 +34,6 @@ claude.md
 prompts/
 .claude/
 tmp-designs/
+
+# Storage engine data
+data/

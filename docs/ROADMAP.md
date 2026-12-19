@@ -28,9 +28,10 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 3.5 Followers catch up after a gap, and check the sender and key range
 
 ## 4. Replica recovery — `feature/4-replica-recovery`
-- [ ] 4.1 Snapshot reads do not block writes, and carry sequence numbers and tombstones
-- [ ] 4.2 Replay sends only missing entries when it can; terms detect diverged logs
-- [ ] 4.3 Nodes serve gRPC before recovering, and replicas catch up while running
+- [x] 4.1 Recovery reads a consistent view without blocking writes, in bounded batches
+- [x] 4.2 Replay sends only missing entries when it can; terms detect diverged logs
+- [x] 4.3 Nodes serve gRPC before recovering, and replicas catch up while running
+- [x] 4.4 Values too large to replicate are refused instead of blocking the queue
 
 ## 5. Routing errors and failover — `feature/5-routing-failover`
 - [ ] 5.1 Errors map to 404, 503 and 504 (B-8, B-I14)

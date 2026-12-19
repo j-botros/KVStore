@@ -16,6 +16,7 @@ func TestOpenStorageEngine_SeparateDirsAreIsolated(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(e.Close)
 		return e
 	}
 

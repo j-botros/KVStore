@@ -6,7 +6,9 @@ import (
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -66,51 +68,38 @@ func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteReques
 
 // Fault Tolerance
 
-// Replay streams the full dataset of one shard to a recovering peer.
-//
-// It calls Shard.Scan, which holds a read lock on the storage engine for the
-// entire duration. Entries are batched into chunks of up to 500 entries each to
-// bound per-chunk memory usage. The final chunk carries SenderSeqNum and
-// IsLast=true so the receiver knows it received a complete snapshot and can
-// update its replication sequence number.
-//
-// If the stream breaks mid-scan, yield returns the send error, which propagates
-// back through Scan and out of Replay immediately (no further disk I/O occurs).
+// Replay streams what a recovering peer is missing of one shard, or a full copy.
+// Headers carry the donor's term and say which of the two it is. The final
+// chunk carries SenderSeqNum and IsLast=true, so the receiver knows the copy is
+// complete. A broken stream stops the replay.
 func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) error {
 	shard, err := s.shard(stream.Context())
 	if err != nil {
 		return err
 	}
-
-	// Read the sequence number before the data. Writes made in between may then be
-	// in the snapshot without being counted, so the receiver gets them twice, which
-	// is harmless. The other way round it would miss them.
-	seq := shard.GetSeqNum()
-
-	const batchSize = 500
-	batch := make([]*LogEntry, 0, batchSize)
-
-	err = shard.Scan(func(key string, value []byte) error {
-		batch = append(batch, &LogEntry{Key: key, Value: value})
-		if len(batch) >= batchSize {
-			if err := stream.Send(&ReplayChunk{Entries: batch}); err != nil {
+	from := coordinator.Position{Term: incoming(stream.Context(), termKey), SeqNum: req.RecoveringSeqNum}
+	sentHeader := false
+	err = shard.Replay(from, func(c coordinator.ReplayChunk) error {
+		if !sentHeader {
+			header := metadata.Pairs(termKey, c.Donor.Term)
+			if c.Delta {
+				header.Set(deltaKey, "true")
+			}
+			if err := stream.SendHeader(header); err != nil {
 				return err
 			}
-			batch = batch[:0]
+			sentHeader = true
 		}
-		return nil
+		msg := &ReplayChunk{SenderSeqNum: c.Donor.SeqNum, IsLast: c.IsLast}
+		for _, e := range c.Entries {
+			msg.Entries = append(msg.Entries, toWire(e))
+		}
+		return stream.Send(msg)
 	})
 	if err != nil {
-		return status.Errorf(codes.Internal, "Replay: scan failed: %v", err)
+		return status.Errorf(codes.Internal, "Replay failed: %v", err)
 	}
-
-	// Send the final (possibly partial) batch with the donor's sequence number
-	// and the IsLast marker so the receiver knows the snapshot is complete.
-	return stream.Send(&ReplayChunk{
-		Entries:      batch,
-		SenderSeqNum: seq,
-		IsLast:       true,
-	})
+	return nil
 }
 
 func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequest) (*ReplicateEntryResponse, error) {
@@ -127,12 +116,7 @@ func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequ
 	if err := shard.CheckLeader(incoming(ctx, nodeIDKey)); err != nil {
 		return &ReplicateEntryResponse{Success: false, ErrorDetail: err.Error()}, nil
 	}
-	err = shard.ReplicateEntry(coordinator.LogEntry{
-		SeqNum:    entry.SeqNum,
-		Operation: entry.Operation,
-		Key:       entry.Key,
-		Value:     entry.Value,
-	})
+	err = shard.ReplicateEntry(fromWire(entry))
 	if err != nil {
 		return &ReplicateEntryResponse{Success: false, ErrorDetail: err.Error()}, nil
 	}
@@ -147,8 +131,15 @@ func (s *GRPCServer) GetSeqNum(
 	if err != nil {
 		return nil, err
 	}
+	pos, err := shard.Position()
+	if err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
+	if err := grpc.SetHeader(ctx, metadata.Pairs(termKey, pos.Term)); err != nil {
+		return nil, err
+	}
 	return &GetSeqNumResponse{
-		SeqNum: shard.GetSeqNum(),
+		SeqNum: pos.SeqNum,
 		NodeId: s.nodeId,
 	}, nil
 }

@@ -3,7 +3,6 @@ package storageengine
 import (
 	"fmt"
 	"hash/crc32"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -37,8 +36,14 @@ type StorageEngine struct {
 
 	compactQueued atomic.Bool // a goroutine is waiting to check the levels again
 
+	bgMu   sync.Mutex     // guards closed, and adding to bg
+	closed bool           // no more background work may start
+	bg     sync.WaitGroup // running background work
+
 	manifestMu sync.Mutex    // serializes manifest updates
 	flushedSeq atomic.Uint64 // highest seq written to an SSTable
+	prunedSeq  atomic.Uint64 // highest seq of a tombstone that compaction dropped
+	term       atomic.Value  // string; see Term
 
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
@@ -132,7 +137,7 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 
 	// Finish flushes that were pending when the process stopped.
 	if len(e.immutables) > 0 {
-		go func() { _ = e.flushImmutables() }()
+		e.background(func() { _ = e.flushImmutables() })
 	}
 	return e, nil
 }
@@ -161,6 +166,10 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 	}
 
 	// Step 1: Recover SSTable state.
+	m, err := readManifest(dir)
+	if err != nil {
+		return nil, fmt.Errorf("rebuildEngine: %w", err)
+	}
 	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(dir, l0Capacity, growthFactor, crcTable)
 	if err != nil {
 		return nil, fmt.Errorf("rebuildEngine: rebuildSstables: %w", err)
@@ -256,6 +265,12 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		// mu and compacting are ready to use with their zero values
 	}
 	e.flushedSeq.Store(maxSstSeq)
+	if m != nil {
+		e.prunedSeq.Store(m.PrunedSeq)
+		e.term.Store(m.Term)
+	} else {
+		e.prunedSeq.Store(maxSstSeq) // unknown, so assume the worst
+	}
 
 	// The counts are not stored, so take them from the data.
 	err = e.Scan(func(key string, value []byte) error {
@@ -403,7 +418,7 @@ func (e *StorageEngine) Delete(key string) error {
 // Scan stops immediately and returns that error.
 //
 // Scan acquires a read lock for its entire duration, which blocks concurrent
-// writes and flushes. See the storage engine README for the tradeoffs.
+// writes. Use NewView to read without blocking them.
 //
 // Parameters:
 //   - yield (func(key string, value []byte) error): Callback invoked once per live entry.
@@ -415,220 +430,44 @@ func (e *StorageEngine) Delete(key string) error {
 //   - Propagates any error returned by yield.
 //   - Propagates I/O errors from reading SSTable files.
 func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
-	// Hold a single read lock for the full snapshot to prevent flushes from
-	// rotating memtables mid-scan.
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-
-	// Collect 1 iterator head per memtable
-
-	type memIter struct{ curr *node }
-
-	allMems := make([]memIter, 0, 1+len(e.immutables))
-	if e.active.memtable.head.next[0] != nil {
-		allMems = append(allMems, memIter{e.active.memtable.head.next[0]})
+	v, err := e.viewLocked()
+	if err != nil {
+		return fmt.Errorf("Scan: %w", err)
 	}
-	for _, imm := range e.immutables {
-		if imm.memtable.head.next[0] != nil {
-			allMems = append(allMems, memIter{imm.memtable.head.next[0]})
-		}
-	}
-
-	// Collect 1 iterator head per SST across all levels
-	// Each sstIter keeps a file open and advances block-by-block via readEntry
-
-	type sstIter struct {
-		s    *sst
-		f    *os.File
-		rdr  *io.SectionReader
-		blkI int    // index into *s.index for the current block
-		head *entry // nil = exhausted
-	}
-
-	closeIter := func(it *sstIter) {
-		if it != nil && it.f != nil {
-			it.f.Close()
-			it.f = nil
-		}
-	}
-
-	openSstIter := func(s *sst) (*sstIter, error) {
-		f, err := os.Open(s.path())
-		if err != nil {
-			return nil, err
-		}
-		iter := &sstIter{s: s, f: f, blkI: 0}
-		if len(*s.index) == 0 {
-			f.Close()
-			return nil, nil // empty SST; skip it
-		}
-		blk := (*s.index)[0]
-		iter.rdr = io.NewSectionReader(f, int64(blk.offset), int64(blk.length))
-		e, err := readEntry(iter.rdr, e.crcTable)
-		if err == ErrEntryNotFound {
-			f.Close()
-			return nil, nil // empty SST; skip it
-		} else if err != nil {
-			f.Close()
-			return nil, err
-		} else {
-			iter.head = e
-		}
-		return iter, nil
-	}
-
-	// advanceSst reads the next entry from an sstIter, advancing blocks as needed.
-	// When an SST is exhausted, it closes the underlying file immediately.
-	advanceSst := func(it *sstIter) error {
-		e2, err := readEntry(it.rdr, e.crcTable)
-		if err == nil {
-			it.head = e2
-			return nil
-		}
-		if err != ErrEntryNotFound {
-			closeIter(it)
-			return err
-		}
-		// Current block exhausted; move to the next block.
-		for {
-			it.blkI++
-			if it.blkI >= len(*it.s.index) {
-				it.head = nil // SST fully exhausted
-				closeIter(it) // release file descriptor immediately
-				return nil
-			}
-			blk := (*it.s.index)[it.blkI]
-			it.rdr = io.NewSectionReader(it.f, int64(blk.offset), int64(blk.length))
-			e2, err = readEntry(it.rdr, e.crcTable)
-			if err == nil {
-				it.head = e2
-				return nil
-			} else if err == ErrEntryNotFound {
-				continue // empty block; try next
-			}
-			closeIter(it)
-			return err
-		}
-	}
-
-	// Open the files under the sstables read lock, so a compaction cannot delete
-	// one first. Once open, a file stays readable even after it is deleted.
-	e.sstables.mu.RLock()
-	defer e.sstables.mu.RUnlock()
-	var sstPtrs []*sst
-	for _, lvl := range e.sstables.levels {
-		for _, s := range lvl.sstList {
-			sstPtrs = append(sstPtrs, s)
-		}
-	}
-
-	allSsts := make([]*sstIter, 0, len(sstPtrs))
-	for _, s := range sstPtrs {
-		it, err := openSstIter(s)
-		if err != nil {
-			// Close any already-opened iters before returning.
-			for _, open := range allSsts {
-				closeIter(open)
-			}
-			return fmt.Errorf("Scan: open SST level-%d/%d: %w", s.level, s.filenum, err)
-		}
-		if it != nil {
-			allSsts = append(allSsts, it)
-		}
-	}
-
-	// Ensure all SST files are closed when Scan returns (e.g. on early abort or error).
-	defer func() {
-		for _, it := range allSsts {
-			closeIter(it)
-		}
-	}()
-
-	// k-way merge — pick the smallest key across all sources at each
-	// step, resolve duplicate keys by highest seq, skip tombstones.
-
-	for {
-		// Find the minimum key among all non-exhausted sources.
-		minKey := ""
-		found := false
-		for _, mi := range allMems {
-			if mi.curr == nil {
-				continue
-			}
-			if !found || mi.curr.key < minKey {
-				minKey = mi.curr.key
-				found = true
-			}
-		}
-		for _, it := range allSsts {
-			if it.head == nil {
-				continue
-			}
-			if !found || it.head.key < minKey {
-				minKey = it.head.key
-				found = true
-			}
-		}
-		if !found {
-			break // all sources exhausted
-		}
-
-		// Among all sources at minKey, pick the one with the highest seq.
-		winnerSeq := uint64(0)
-		winnerTombstone := false
-		var winnerValue []byte
-
-		for i := range allMems {
-			if allMems[i].curr == nil || allMems[i].curr.key != minKey {
-				continue
-			}
-			if allMems[i].curr.seq >= winnerSeq {
-				winnerSeq = allMems[i].curr.seq
-				winnerTombstone = allMems[i].curr.tombstone
-				winnerValue = allMems[i].curr.value
-			}
-		}
-		for _, it := range allSsts {
-			if it.head == nil || it.head.key != minKey {
-				continue
-			}
-			if it.head.seq >= winnerSeq {
-				winnerSeq = it.head.seq
-				winnerTombstone = it.head.tombstone
-				winnerValue = it.head.value
-			}
-		}
-
-		// Advance every source that was at minKey (discard stale duplicates).
-		for i := range allMems {
-			if allMems[i].curr != nil && allMems[i].curr.key == minKey {
-				allMems[i].curr = allMems[i].curr.next[0]
-			}
-		}
-		for _, it := range allSsts {
-			if it.head != nil && it.head.key == minKey {
-				if err := advanceSst(it); err != nil {
-					return fmt.Errorf("Scan: advance SST: %w", err)
-				}
-			}
-		}
-
-		// Skip tombstones — the key was deleted.
-		if winnerTombstone {
-			continue
-		}
-
-		if err := yield(minKey, winnerValue); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	defer v.Close()
+	return v.Live(func(en Entry) error { return yield(en.Key, en.Value) })
 }
 
 /* ====================================================================================
 	BACKGROUND METHODS
 ==================================================================================== */
+
+// background runs f in a goroutine that Close waits for. After Close it does
+// nothing.
+func (e *StorageEngine) background(f func()) {
+	e.bgMu.Lock()
+	defer e.bgMu.Unlock()
+	if e.closed {
+		return
+	}
+	e.bg.Add(1)
+	go func() {
+		defer e.bg.Done()
+		f()
+	}()
+}
+
+// Close waits for running flushes and compactions and starts no new ones, so
+// nothing touches the engine's files afterwards. Writes not yet in an SSTable are
+// safe in the WAL. The engine must not be written to after Close.
+func (e *StorageEngine) Close() {
+	e.bgMu.Lock()
+	e.closed = true
+	e.bgMu.Unlock()
+	e.bg.Wait()
+}
 
 // rotateLocked freezes the active memlog and starts a new one. Callers hold e.mu.
 func (e *StorageEngine) rotateLocked() {
@@ -706,7 +545,7 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 	e.flushRuns.Add(1)
 
 	// Step 5: Compact in the background if a level is now over capacity
-	go e.compactLevels()
+	e.background(e.compactLevels)
 
 	return nil
 }
@@ -749,13 +588,13 @@ func (e *StorageEngine) compactLater() {
 	if !e.compactQueued.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
+	e.background(func() {
 		for e.compacting.Load() {
 			time.Sleep(5 * time.Millisecond)
 		}
 		e.compactQueued.Store(false)
 		e.compactLevels()
-	}()
+	})
 }
 
 // compact merges an SSTable with overlapping SSTables from the next level to reclaim space and order data.
@@ -852,6 +691,9 @@ func (e *StorageEngine) mergeDown(srcSst *sst) error {
 			return err
 		}
 	}
+
+	// Raise prunedSeq before the swap, so nobody sees the new files without it.
+	e.raisePrunedSeq(src.prunedSeq)
 
 	// Step 3: Atomically swap old SSTs out and new SSTs in under a brief exclusive lock
 	e.sstables.mu.Lock()

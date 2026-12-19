@@ -47,22 +47,31 @@ func (m *mockNodeClient) ReplicateEntry(ctx context.Context, entry LogEntry) err
 	return nil
 }
 
-func (m *mockNodeClient) GetSeqNum(ctx context.Context) (uint64, error) {
+func (m *mockNodeClient) Position(ctx context.Context) (Position, error) {
 	if m.getSeqNumFunc != nil {
-		return m.getSeqNumFunc(ctx)
+		seq, err := m.getSeqNumFunc(ctx)
+		return Position{SeqNum: seq}, err
 	}
-	return 0, nil
+	return Position{}, nil
 }
 
-func (m *mockNodeClient) ReplaySnapshot(
-	ctx context.Context,
-	recoveringSeqNum uint64,
-	onChunk func(donorSeqNum uint64, entries []LogEntry, isLast bool) error,
-) error {
-	if m.replaySnapshotFunc != nil {
-		return m.replaySnapshotFunc(ctx, recoveringSeqNum, onChunk)
+// Replay turns the simpler replaySnapshotFunc into a full copy without a term.
+func (m *mockNodeClient) Replay(ctx context.Context, from Position, onChunk func(ReplayChunk) error) error {
+	if m.replaySnapshotFunc == nil {
+		return nil
 	}
-	return nil
+	return m.replaySnapshotFunc(ctx, from.SeqNum, func(seq uint64, entries []LogEntry, isLast bool) error {
+		return onChunk(fullCopyChunk(seq, entries, isLast))
+	})
+}
+
+func fullCopyChunk(seq uint64, entries []LogEntry, isLast bool) ReplayChunk {
+	c := ReplayChunk{Donor: Position{SeqNum: seq}, IsLast: isLast}
+	for _, e := range entries {
+		e.Operation = "PUT"
+		c.Entries = append(c.Entries, e)
+	}
+	return c
 }
 
 // newSingleShard builds a coordinator for a node that holds exactly one shard.
@@ -96,6 +105,7 @@ func setupTestCoordinatorWithFollowers(t *testing.T, isLeader bool, leaderClient
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(engine.Close)
 
 	router := NewShardRouter(nil)
 	coord := newSingleShard(engine, router, leaderClient, "", "", isLeader, followers)

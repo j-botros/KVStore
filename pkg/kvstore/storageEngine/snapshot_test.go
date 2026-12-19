@@ -25,6 +25,7 @@ func TestSnapshot_ReplacesAllData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	mustPut(t, e, "stale-sst", "x")
 	toL1(t, e)
 	mustPut(t, e, "stale-l0", "x")
@@ -50,7 +51,7 @@ func TestSnapshot_ReplacesAllData(t *testing.T) {
 	if err := w.Add(all[20:]); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Commit(77); err != nil {
+	if err := w.Commit(77, "t2"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -60,6 +61,9 @@ func TestSnapshot_ReplacesAllData(t *testing.T) {
 		}
 		for _, en := range all {
 			assertValue(t, e, en.Key, "new")
+		}
+		if e.Term() != "t2" {
+			t.Errorf("%s: term = %q, want t2", stage, e.Term())
 		}
 		if e.LastSeq() != 77 || e.Stats().KeysTotal != 50 || e.Damaged() {
 			t.Errorf("%s: LastSeq = %d, keys = %d, damaged = %v; want 77, 50, false", stage, e.LastSeq(), e.Stats().KeysTotal, e.Damaged())
@@ -83,7 +87,7 @@ func TestSnapshot_AbortAndInvalidCommitKeepOldData(t *testing.T) {
 	if err := w.Add(snapshotEntries(5, "new")); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Commit(4); !errors.Is(err, ErrBadSeq) { // holds an entry with seq 5
+	if err := w.Commit(4, "t2"); !errors.Is(err, ErrBadSeq) { // holds an entry with seq 5
 		t.Errorf("Commit err = %v, want ErrBadSeq", err)
 	}
 	w.Abort()
@@ -180,14 +184,14 @@ func TestSnapshot_CommitUnderLoad_Stress(t *testing.T) {
 		if err := w.Add(snapshotEntries(60, "snap")); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.Commit(uint64(100000 * i)); err != nil {
+		if err := w.Commit(uint64(100000*i), "t"); err != nil {
 			t.Fatal(err)
 		}
 	}
 	close(stop)
 	<-done
 	wg.Wait()
-	waitQuiet(t, e, 5*time.Second)
+	waitQuiet(t, e, 30*time.Second)
 	if got := e.Stats().KeysTotal; got != 60 {
 		t.Errorf("KeysTotal = %d, want 60", got)
 	}

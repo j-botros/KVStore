@@ -100,8 +100,10 @@ func (f *fakeNode) ForwardDelete(ctx context.Context, key string) error {
 	return nil
 }
 func (f *fakeNode) ReplicateEntry(context.Context, coordinator.LogEntry) error { return nil }
-func (f *fakeNode) GetSeqNum(context.Context) (uint64, error)                  { return 0, nil }
-func (f *fakeNode) ReplaySnapshot(context.Context, uint64, func(uint64, []coordinator.LogEntry, bool) error) error {
+func (f *fakeNode) Position(context.Context) (coordinator.Position, error) {
+	return coordinator.Position{}, nil
+}
+func (f *fakeNode) Replay(context.Context, coordinator.Position, func(coordinator.ReplayChunk) error) error {
 	return nil
 }
 
@@ -145,6 +147,7 @@ func newServer(t *testing.T, o srvOpts) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(engine.Close)
 	coord := newSingleShard(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
 	to := defaultTimeouts
 	if o.timeouts != nil {
@@ -584,5 +587,17 @@ func TestMetrics_KeysTotal_DeleteMissingUnchanged(t *testing.T) {
 	after := scrape(t, h)
 	if d := metric(t, after, "kv_keys_total") - metric(t, before, "kv_keys_total"); d != 0 {
 		t.Fatalf("BUG B-7 (deleting a missing key decrements KeysTotal): kv_keys_total delta = %v, want 0", d)
+	}
+}
+
+func TestHTTP_Put_TooLarge(t *testing.T) {
+	h := newServer(t, srvOpts{isLeader: true})
+	for name, size := range map[string]int{"value over the entry limit": coordinator.MaxEntryBytes, "body over the body limit": maxBodyBytes} {
+		body := `{"key":"k","value":"` + strings.Repeat("v", size) + `"}`
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/kv", strings.NewReader(body)))
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s: status %d, want 413", name, w.Code)
+		}
 	}
 }

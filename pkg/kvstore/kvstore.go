@@ -27,14 +27,16 @@ func NewKVStore(storeCtrl *ctrl.StoreController, monitoringCtrl *ctrl.Monitoring
 	}
 }
 
-func (kvstore *KVStore) Start(httpPort int, grpcPort int) error {
+// Start runs the gRPC server, then beforeHTTP, then the HTTP server. It returns
+// when the HTTP server stops.
+func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) error {
 	// 1. Start the gRPC server in a background goroutine
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", grpcPort))
 	if err != nil {
 		return fmt.Errorf("failed to listen on gRPC port %d: %w", grpcPort, err)
 	}
 
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(grpcInterface.ServerOptions()...)
 	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
 
 	go func() {
@@ -43,6 +45,8 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int) error {
 			log.Printf("gRPC server error: %v", err)
 		}
 	}()
+
+	beforeHTTP()
 
 	// 2. Set up HTTP routes
 	mux := http.NewServeMux()

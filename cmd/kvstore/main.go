@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// maxStartupWait is how long a node holds back its HTTP server for recovery.
+const maxStartupWait = 12 * time.Second
+
 func main() {
 	// Configure logging
 	log.SetOutput(os.Stdout)
@@ -34,13 +37,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
-
-	// Recover shards that are empty or behind before serving traffic.
-	recoveryCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := coord.RecoverIfNeeded(recoveryCtx); err != nil {
-		log.Printf("Warning: startup recovery failed: %v", err)
-	}
-	cancel()
 
 	// Build HTTP handler timeouts from config, falling back to safe defaults if
 	// the fields were omitted from config.yaml (zero value means not set).
@@ -71,7 +67,18 @@ func main() {
 
 	kvstore := kvstore.NewKVStore(storeCtrl, monCtrl, grpcSrv, config.Server.NodeId)
 
-	err = kvstore.Start(config.Server.HttpPort, config.Server.GrpcPort)
+	// Peers may need this node to recover, and this node may need them, so recovery
+	// starts once the gRPC server is up. Clients are let in when it is done, or
+	// after a while in any case: shards that are ready can then be used already.
+	recoverShards := func() {
+		coord.Start()
+		ctx, cancel := context.WithTimeout(context.Background(), maxStartupWait)
+		defer cancel()
+		if err := coord.WaitReady(ctx); err != nil {
+			log.Printf("Warning: serving clients before recovery is complete: %v", err)
+		}
+	}
+	err = kvstore.Start(config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
 	if err != nil {
 		log.Fatalf("Server failed to start: %v", err)
 	}
