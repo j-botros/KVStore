@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sync"
 	"sync/atomic"
-	"time"
 
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
@@ -34,13 +34,18 @@ type Shard struct {
 	engine       *storageengine.StorageEngine
 	leaderClient NodeClient
 	followers    []NodeClient
+	replicators  []*replicator // one per follower
 
-	seqNum atomic.Uint64 // monotonically increasing log index for replication
+	writeMu sync.Mutex    // keeps the engine, seqNum and the replication queues in the same order
+	seqNum  atomic.Uint64 // monotonically increasing log index for replication
+
+	ctx   context.Context // ends when the shard closes
+	close context.CancelFunc
 }
 
 // NewShard builds this node's copy of a shard.
 func NewShard(cfg ShardConfig) *Shard {
-	return &Shard{
+	s := &Shard{
 		id:           cfg.ID,
 		minKey:       cfg.MinKey,
 		maxKey:       cfg.MaxKey,
@@ -49,7 +54,15 @@ func NewShard(cfg ShardConfig) *Shard {
 		leaderClient: cfg.LeaderClient,
 		followers:    cfg.Followers,
 	}
+	s.ctx, s.close = context.WithCancel(context.Background())
+	for _, f := range cfg.Followers {
+		s.replicators = append(s.replicators, newReplicator(s.ctx, s.id, f))
+	}
+	return s
 }
+
+// Close stops replication. Entries still queued are not sent.
+func (s *Shard) Close() { s.close() }
 
 // ownsKey reports whether key falls in this shard's range [minKey, maxKey).
 func (s *Shard) ownsKey(key string) bool {
@@ -80,10 +93,12 @@ func (s *Shard) Put(ctx context.Context, key string, value []byte) error {
 		return s.leaderClient.ForwardPut(ctx, key, value)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	if err := s.engine.Put(key, value); err != nil {
 		return err
 	}
-	s.replicateAsync(LogEntry{
+	s.replicate(LogEntry{
 		SeqNum:    s.seqNum.Add(1),
 		Operation: "PUT",
 		Key:       key,
@@ -101,6 +116,8 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 		return s.leaderClient.ForwardDelete(ctx, key)
 	}
 
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	err := s.engine.Delete(key)
 	if errors.Is(err, storageengine.ErrKeyNotFound) {
 		return ErrNotFound
@@ -108,7 +125,7 @@ func (s *Shard) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	s.replicateAsync(LogEntry{
+	s.replicate(LogEntry{
 		SeqNum:    s.seqNum.Add(1),
 		Operation: "DELETE",
 		Key:       key,
@@ -235,17 +252,10 @@ func (s *Shard) RecoverIfNeeded(ctx context.Context) error {
 	return nil
 }
 
-// replicateAsync fans out the log entry to all followers in background goroutines.
-// Failures are logged but do not block the caller (fire-and-forget).
-func (s *Shard) replicateAsync(entry LogEntry) {
-	for _, follower := range s.followers {
-		go func(f NodeClient) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := f.ReplicateEntry(ctx, entry); err != nil {
-				log.Printf("replication to follower failed (seq=%d key=%q): %v",
-					entry.SeqNum, entry.Key, err)
-			}
-		}(follower)
+// replicate queues an entry for every follower. It does not wait for them.
+// Callers hold writeMu.
+func (s *Shard) replicate(entry LogEntry) {
+	for _, r := range s.replicators {
+		r.enqueue(entry)
 	}
 }
