@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -159,6 +160,13 @@ func defaultOpts() nodeOpts {
 
 type ports struct{ http, grpc int }
 
+// nextPort is the next port to try. Ports lie below the range the system uses for
+// outgoing connections, so nothing else takes one between choosing and using it,
+// and each test process starts elsewhere, so several can run at once.
+var nextPort atomic.Int32
+
+func init() { nextPort.Store(20000 + int32(os.Getpid()%280)*100) }
+
 // freePorts reserves n distinct HTTP/gRPC port pairs on 127.0.0.1. All listeners
 // are held open until every port is chosen so no two pairs collide.
 func freePorts(n int) ([]ports, error) {
@@ -169,12 +177,14 @@ func freePorts(n int) ([]ports, error) {
 		}
 	}()
 	next := func() (int, error) {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return 0, err
+		for range 1000 {
+			port := 20000 + int(nextPort.Add(1)-20000)%28000
+			if l, err := net.Listen("tcp", fmt.Sprintf(":%d", port)); err == nil {
+				ls = append(ls, l)
+				return port, nil
+			}
 		}
-		ls = append(ls, l)
-		return l.Addr().(*net.TCPAddr).Port, nil
+		return 0, errors.New("found no free port")
 	}
 	out := make([]ports, n)
 	for i := range out {
