@@ -22,7 +22,7 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 3. Replication log — `feature/3-replication-log`
 - [x] 3.1 Engine applies batches of entries at given sequence numbers
-- [ ] 3.2 Engine replaces all its data with a snapshot, atomically (B-5)
+- [x] 3.2 Engine replaces all its data with a snapshot, atomically (B-5)
 - [ ] 3.3 Leader sends through one ordered, retrying queue per follower (B-3)
 - [ ] 3.4 Shards take their sequence number from the engine, so it survives restarts (B-4)
 - [ ] 3.5 Followers drop duplicates, reject gaps, and check the sender and key range

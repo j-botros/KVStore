@@ -155,6 +155,11 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacity uint64, growthFactor int) (*StorageEngine, error) {
 	crcTable := crc32.MakeTable(crc32.Castagnoli)
 
+	// Step 0: Finish replacing the data if a snapshot was being installed.
+	if err := installSnapshot(dir); err != nil {
+		return nil, fmt.Errorf("rebuildEngine: installSnapshot: %w", err)
+	}
+
 	// Step 1: Recover SSTable state.
 	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(dir, l0Capacity, growthFactor, crcTable)
 	if err != nil {
