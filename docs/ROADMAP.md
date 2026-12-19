@@ -53,7 +53,7 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 8. Bug fixes — `fix/shutdown-and-bloom-filters`
 - [x] 8.1 Shutdown no longer cuts off requests on open connections
-- [ ] 8.2 Bloom filters spare lookups of absent keys the disk read
+- [x] 8.2 Bloom filters spare lookups of absent keys the disk read
 
 ## Not planned here
 - Automatic leader election (listed as future work in the design)
