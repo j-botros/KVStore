@@ -45,7 +45,7 @@ func TestShardRouter_FindShard_Bounds(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("RouteWrite(%q) picked the wrong shard", tc.key)
 			}
-			got, err = r.RouteRead(tc.key)
+			got, err = readFrom(r, tc.key)
 			if err != nil {
 				t.Fatalf("RouteRead(%q): %v", tc.key, err)
 			}
@@ -64,7 +64,7 @@ func TestShardRouter_NoShardForKey(t *testing.T) {
 	}
 	for name, r := range cases {
 		t.Run(name, func(t *testing.T) {
-			if c, err := r.RouteRead("a"); err == nil {
+			if c, err := readFrom(r, "a"); err == nil {
 				t.Errorf("RouteRead(a) = (%v, nil), want error", c)
 			}
 			if c, err := r.RouteWrite("a"); err == nil {
@@ -81,7 +81,7 @@ func TestShardRouter_RoundRobinReads_LeaderAndFollowers(t *testing.T) {
 	})
 	want := []NodeClient{n[0], n[1], n[2], n[0], n[1], n[2], n[0]}
 	for i, w := range want {
-		got, err := r.RouteRead("k")
+		got, err := readFrom(r, "k")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -98,10 +98,10 @@ func TestShardRouter_RoundRobinIsPerShard(t *testing.T) {
 		{MinKey: "m", MaxKey: "", Leader: b[0], Followers: []NodeClient{b[1]}},
 	})
 	// Reads to shard A must not advance shard B's cursor.
-	r.RouteRead("a")
-	r.RouteRead("a")
-	r.RouteRead("a")
-	if got, _ := r.RouteRead("z"); got != b[0] {
+	readFrom(r, "a")
+	readFrom(r, "a")
+	readFrom(r, "a")
+	if got, _ := readFrom(r, "z"); got != b[0] {
 		t.Fatalf("first read on shard B went to node %d, want its leader", indexOf(b, got))
 	}
 }
@@ -112,7 +112,7 @@ func TestShardRouter_WritesAlwaysGoToLeader(t *testing.T) {
 		{MinKey: "", MaxKey: "", Leader: n[0], Followers: []NodeClient{n[1], n[2]}},
 	})
 	for i := 0; i < 10; i++ {
-		r.RouteRead("k") // interleaved reads must not affect write routing
+		readFrom(r, "k") // interleaved reads must not affect write routing
 		got, err := r.RouteWrite("k")
 		if err != nil {
 			t.Fatal(err)
@@ -133,7 +133,7 @@ func TestShardRouter_NoLeader(t *testing.T) {
 	}
 	// Reads still work over the followers.
 	for i, w := range []NodeClient{n[0], n[1], n[0]} {
-		got, err := r.RouteRead("k")
+		got, err := readFrom(r, "k")
 		if err != nil {
 			t.Fatalf("RouteRead #%d: %v", i, err)
 		}
@@ -145,7 +145,7 @@ func TestShardRouter_NoLeader(t *testing.T) {
 
 func TestShardRouter_NoNodes(t *testing.T) {
 	r := NewShardRouter([]ShardNodeConfig{{MinKey: "", MaxKey: ""}})
-	if c, err := r.RouteRead("k"); err == nil {
+	if c, err := readFrom(r, "k"); err == nil {
 		t.Fatalf("RouteRead with no nodes = (%v, nil), want error", c)
 	}
 	if c, err := r.RouteWrite("k"); err == nil {
@@ -170,7 +170,7 @@ func TestShardRouter_ConcurrentReadsAreFair(t *testing.T) {
 			defer wg.Done()
 			local := map[NodeClient]int{}
 			for i := 0; i < perG; i++ {
-				c, err := r.RouteRead("k")
+				c, err := readFrom(r, "k")
 				if err != nil {
 					t.Error(err)
 					return
@@ -200,4 +200,13 @@ func indexOf(ns []*mockNodeClient, c NodeClient) int {
 		}
 	}
 	return -1
+}
+
+// readFrom returns the node a read goes to first.
+func readFrom(r *ShardRouter, key string) (NodeClient, error) {
+	nodes, err := r.RouteRead(key)
+	if err != nil {
+		return nil, err
+	}
+	return nodes[0], nil
 }

@@ -228,6 +228,13 @@ func (c *switchClient) Position(ctx context.Context) (Position, error) {
 	return c.NodeClient.Position(ctx)
 }
 
+func (c *switchClient) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
+	if c.down.Load() {
+		return nil, false, ErrUnavailable
+	}
+	return c.NodeClient.ForwardGet(ctx, key)
+}
+
 // boot opens a replica's directory and starts it the way a node does.
 func (r *replica) boot(isLeader bool, peers ...NodeClient) {
 	r.t.Helper()
@@ -306,8 +313,8 @@ func TestStart_FollowerWithoutLeader(t *testing.T) {
 	for name, r := range map[string]*replica{"damaged": follower, "empty": empty} {
 		r.boot(false, down)
 		time.Sleep(2 * recoveryRetryDelay)
-		if _, err := r.c.Get(context.Background(), "a"); !errors.Is(err, ErrRecovering) {
-			t.Errorf("%s follower: Get err = %v, want ErrRecovering", name, err)
+		if _, err := r.c.Get(context.Background(), "a"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s follower: Get err = %v, want ErrUnavailable", name, err)
 		}
 	}
 }

@@ -5,14 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
-	grpcstatus "google.golang.org/grpc/status"
 )
 
 // NodeClientAdapter wraps the generated KVStoreClient and satisfies
@@ -42,17 +43,34 @@ func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
 // maxMessageBytes fits the largest entry on top of an almost full replay batch.
 const maxMessageBytes = coordinator.MaxEntryBytes + 4<<20
 
+const (
+	pingInterval = 10 * time.Second // the shortest gRPC allows
+	pingTimeout  = 3 * time.Second
+)
+
 // DialOptions returns the options for connections between nodes.
 func DialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes)),
+		// Reconnect soon after a peer restarts. gRPC would wait up to 2 minutes.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 2 * time.Second},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+		// Notice a peer that froze or vanished without closing the connection.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: pingInterval, Timeout: pingTimeout, PermitWithoutStream: true}),
 	}
 }
 
 // ServerOptions returns the matching options for a node's gRPC server.
 func ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{grpc.MaxRecvMsgSize(maxMessageBytes)}
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(maxMessageBytes),
+		// Allow the pings above. By default a server drops clients that ping more than
+		// every 5 minutes.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: pingInterval / 2, PermitWithoutStream: true}),
+	}
 }
 
 // ForShard returns an adapter for one shard that shares this one's connection.
@@ -61,20 +79,17 @@ func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
-	resp, err := a.client.ForwardGet(ctx, &ForwardGetRequest{Key: key})
+	resp, err := a.client.ForwardGet(forwarded(ctx), &ForwardGetRequest{Key: key})
 	if err != nil {
-		if isNotFound(err) {
-			return nil, false, nil
-		}
-		return nil, false, err
+		return nil, false, fromStatus(err)
 	}
 	return resp.Value, resp.Found, nil
 }
 
 func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []byte) error {
-	resp, err := a.client.ForwardPut(ctx, &ForwardPutRequest{Key: key, Value: value})
+	resp, err := a.client.ForwardPut(forwarded(ctx), &ForwardPutRequest{Key: key, Value: value})
 	if err != nil {
-		return err
+		return fromStatus(err)
 	}
 	if !resp.Success {
 		return errors.New("remote put reported failure")
@@ -83,12 +98,9 @@ func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []
 }
 
 func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error {
-	resp, err := a.client.ForwardDelete(ctx, &ForwardDeleteRequest{Key: key})
+	resp, err := a.client.ForwardDelete(forwarded(ctx), &ForwardDeleteRequest{Key: key})
 	if err != nil {
-		if isNotFound(err) {
-			return coordinator.ErrNotFound
-		}
-		return err
+		return fromStatus(err)
 	}
 	if !resp.Success {
 		return errors.New("remote delete reported failure")
@@ -164,10 +176,4 @@ func toWire(e coordinator.LogEntry) *LogEntry {
 
 func fromWire(e *LogEntry) coordinator.LogEntry {
 	return coordinator.LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
-}
-
-// isNotFound returns true when the gRPC status code is NotFound.
-func isNotFound(err error) bool {
-	st, ok := grpcstatus.FromError(err)
-	return ok && st.Code() == codes.NotFound
 }

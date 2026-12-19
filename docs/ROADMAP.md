@@ -34,10 +34,10 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 4.4 Values too large to replicate are refused instead of blocking the queue
 
 ## 5. Routing errors and failover — `feature/5-routing-failover`
-- [ ] 5.1 Errors map to 404, 503 and 504 (B-8, B-I14)
-- [ ] 5.2 Remote reads fail over to another replica
-- [ ] 5.3 Forwarded requests have a hop limit
-- [ ] 5.4 Connections to a restarted or frozen peer recover quickly
+- [x] 5.1 Errors map to 404, 503 and 504 (B-8, B-I14)
+- [x] 5.2 Remote reads fail over to another replica
+- [x] 5.3 Forwarded requests have a hop limit
+- [x] 5.4 Connections to a restarted or frozen peer recover quickly
 
 ## 6. Observability — `feature/6-observability`
 - [ ] 6.1 Replication lag, total disk usage and key-value size metrics

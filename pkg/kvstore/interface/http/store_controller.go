@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	coordinator "kvstore/pkg/kvstore/coordinator"
+	"log"
 	"net/http"
 	"time"
 )
@@ -34,6 +35,29 @@ func (c *StoreController) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /kv/{key}", c.handleDelete)
 }
 
+// writeError answers with the status that tells the client what to do about err.
+// For unexpected errors it sends fallback, and keeps the details in the log.
+func writeError(w http.ResponseWriter, err error, fallback string) {
+	for _, m := range []struct {
+		err    error
+		status int
+	}{
+		{coordinator.ErrNotFound, http.StatusNotFound},
+		{coordinator.ErrReadOnly, http.StatusForbidden},
+		{coordinator.ErrTooLarge, http.StatusRequestEntityTooLarge},
+		{coordinator.ErrUnavailable, http.StatusServiceUnavailable},
+		{coordinator.ErrRecovering, http.StatusServiceUnavailable},
+		{context.DeadlineExceeded, http.StatusGatewayTimeout},
+	} {
+		if errors.Is(err, m.err) {
+			http.Error(w, m.err.Error(), m.status)
+			return
+		}
+	}
+	log.Printf("%s: %v", fallback, err)
+	http.Error(w, fallback, http.StatusInternalServerError)
+}
+
 func (c *StoreController) handleGet(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	defer func() {
@@ -49,11 +73,8 @@ func (c *StoreController) handleGet(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 
 	value, err := c.coordinator.Get(ctx, key)
-	if errors.Is(err, coordinator.ErrNotFound) {
-		http.Error(w, "key not found", http.StatusNotFound)
-		return
-	} else if err != nil {
-		http.Error(w, "failed to fetch value", http.StatusInternalServerError)
+	if err != nil {
+		writeError(w, err, "failed to fetch value")
 		return
 	}
 
@@ -100,11 +121,8 @@ func (c *StoreController) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err = c.coordinator.Put(ctx, body.Key, []byte(body.Value))
-	if errors.Is(err, coordinator.ErrTooLarge) {
-		http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
-		return
-	} else if err != nil {
-		http.Error(w, "failed to put key-value", http.StatusInternalServerError)
+	if err != nil {
+		writeError(w, err, "failed to put key-value")
 		return
 	}
 
@@ -124,11 +142,8 @@ func (c *StoreController) handleDelete(w http.ResponseWriter, r *http.Request) {
 	key := r.PathValue("key")
 
 	err := c.coordinator.Delete(ctx, key)
-	if errors.Is(err, coordinator.ErrNotFound) {
-		http.Error(w, "key not found", http.StatusNotFound)
-		return
-	} else if err != nil {
-		http.Error(w, "failed to delete key", http.StatusInternalServerError)
+	if err != nil {
+		writeError(w, err, "failed to delete key")
 		return
 	}
 
