@@ -59,7 +59,7 @@ func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
-	resp, err := a.client.ForwardGet(ctx, &ForwardGetRequest{Key: key})
+	resp, err := a.client.ForwardGet(forwarded(ctx), &ForwardGetRequest{Key: key})
 	if err != nil {
 		return nil, false, fromStatus(err)
 	}
@@ -67,7 +67,7 @@ func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte,
 }
 
 func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []byte) error {
-	resp, err := a.client.ForwardPut(ctx, &ForwardPutRequest{Key: key, Value: value})
+	resp, err := a.client.ForwardPut(forwarded(ctx), &ForwardPutRequest{Key: key, Value: value})
 	if err != nil {
 		return fromStatus(err)
 	}
@@ -78,7 +78,7 @@ func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []
 }
 
 func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error {
-	resp, err := a.client.ForwardDelete(ctx, &ForwardDeleteRequest{Key: key})
+	resp, err := a.client.ForwardDelete(forwarded(ctx), &ForwardDeleteRequest{Key: key})
 	if err != nil {
 		return fromStatus(err)
 	}

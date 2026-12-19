@@ -37,6 +37,9 @@ func (s *GRPCServer) shard(ctx context.Context) (*coordinator.Shard, error) {
 // Request Forwarding
 
 func (s *GRPCServer) ForwardGet(ctx context.Context, req *ForwardGetRequest) (*ForwardGetResponse, error) {
+	if err := checkHops(ctx); err != nil {
+		return nil, err
+	}
 	val, err := s.coordinator.Get(ctx, req.Key)
 	if errors.Is(err, coordinator.ErrNotFound) {
 		return &ForwardGetResponse{Found: false}, nil
@@ -51,6 +54,9 @@ func (s *GRPCServer) ForwardGet(ctx context.Context, req *ForwardGetRequest) (*F
 }
 
 func (s *GRPCServer) ForwardPut(ctx context.Context, req *ForwardPutRequest) (*ForwardPutResponse, error) {
+	if err := checkHops(ctx); err != nil {
+		return nil, err
+	}
 	err := s.coordinator.Put(ctx, req.Key, req.Value)
 	if err != nil {
 		return nil, toStatus(err)
@@ -59,6 +65,9 @@ func (s *GRPCServer) ForwardPut(ctx context.Context, req *ForwardPutRequest) (*F
 }
 
 func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteRequest) (*ForwardDeleteResponse, error) {
+	if err := checkHops(ctx); err != nil {
+		return nil, err
+	}
 	err := s.coordinator.Delete(ctx, req.Key)
 	if err != nil {
 		return nil, toStatus(err)
