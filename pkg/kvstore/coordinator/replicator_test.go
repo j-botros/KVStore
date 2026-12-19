@@ -126,8 +126,12 @@ func openEngineIn(t *testing.T, dir string) *storageengine.StorageEngine {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	return e
 }
+
+// lateClient lets two coordinators refer to each other: its target is set later.
+type lateClient struct{ NodeClient }
 
 // A follower that misses entries its leader no longer has queued, as after a
 // leader restart, refuses the next one, catches up, and then accepts it.
@@ -140,15 +144,10 @@ func TestReplicateEntry_GapStartsCatchUp(t *testing.T) {
 		}
 	}
 
-	var leader *Coordinator
-	follower := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil),
-		&mockNodeClient{
-			getSeqNumFunc: func(ctx context.Context) (uint64, error) { return coordClient{leader}.GetSeqNum(ctx) },
-			replaySnapshotFunc: func(ctx context.Context, seq uint64, onChunk func(uint64, []LogEntry, bool) error) error {
-				return coordClient{leader}.ReplaySnapshot(ctx, seq, onChunk)
-			},
-		}, "", "", false, nil)
-	leader = newSingleShard(openEngineIn(t, dir), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
+	lateLeader := &lateClient{}
+	follower := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil), lateLeader, "", "", false, nil)
+	leader := newSingleShard(openEngineIn(t, dir), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
+	lateLeader.NodeClient = coordClient{leader}
 
 	if err := follower.shards[0].ReplicateEntry(LogEntry{SeqNum: 3, Operation: "PUT", Key: "c"}); !errors.Is(err, ErrOutOfSync) {
 		t.Errorf("entry after a gap: err = %v, want ErrOutOfSync", err)

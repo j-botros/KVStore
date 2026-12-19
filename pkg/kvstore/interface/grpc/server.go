@@ -6,7 +6,9 @@ import (
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -66,7 +68,8 @@ func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteReques
 
 // Fault Tolerance
 
-// Replay streams the full dataset of one shard to a recovering peer. The final
+// Replay streams what a recovering peer is missing of one shard, or a full copy.
+// Headers carry the donor's term and say which of the two it is. The final
 // chunk carries SenderSeqNum and IsLast=true, so the receiver knows the copy is
 // complete. A broken stream stops the replay.
 func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) error {
@@ -74,12 +77,24 @@ func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) err
 	if err != nil {
 		return err
 	}
-	err = shard.Replay(func(seqNum uint64, entries []coordinator.LogEntry, isLast bool) error {
-		chunk := &ReplayChunk{SenderSeqNum: seqNum, IsLast: isLast}
-		for _, e := range entries {
-			chunk.Entries = append(chunk.Entries, &LogEntry{SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value})
+	from := coordinator.Position{Term: incoming(stream.Context(), termKey), SeqNum: req.RecoveringSeqNum}
+	sentHeader := false
+	err = shard.Replay(from, func(c coordinator.ReplayChunk) error {
+		if !sentHeader {
+			header := metadata.Pairs(termKey, c.Donor.Term)
+			if c.Delta {
+				header.Set(deltaKey, "true")
+			}
+			if err := stream.SendHeader(header); err != nil {
+				return err
+			}
+			sentHeader = true
 		}
-		return stream.Send(chunk)
+		msg := &ReplayChunk{SenderSeqNum: c.Donor.SeqNum, IsLast: c.IsLast}
+		for _, e := range c.Entries {
+			msg.Entries = append(msg.Entries, toWire(e))
+		}
+		return stream.Send(msg)
 	})
 	if err != nil {
 		return status.Errorf(codes.Internal, "Replay failed: %v", err)
@@ -101,12 +116,7 @@ func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequ
 	if err := shard.CheckLeader(incoming(ctx, nodeIDKey)); err != nil {
 		return &ReplicateEntryResponse{Success: false, ErrorDetail: err.Error()}, nil
 	}
-	err = shard.ReplicateEntry(coordinator.LogEntry{
-		SeqNum:    entry.SeqNum,
-		Operation: entry.Operation,
-		Key:       entry.Key,
-		Value:     entry.Value,
-	})
+	err = shard.ReplicateEntry(fromWire(entry))
 	if err != nil {
 		return &ReplicateEntryResponse{Success: false, ErrorDetail: err.Error()}, nil
 	}
@@ -121,8 +131,12 @@ func (s *GRPCServer) GetSeqNum(
 	if err != nil {
 		return nil, err
 	}
+	pos := shard.Position()
+	if err := grpc.SetHeader(ctx, metadata.Pairs(termKey, pos.Term)); err != nil {
+		return nil, err
+	}
 	return &GetSeqNumResponse{
-		SeqNum: shard.GetSeqNum(),
+		SeqNum: pos.SeqNum,
 		NodeId: s.nodeId,
 	}, nil
 }

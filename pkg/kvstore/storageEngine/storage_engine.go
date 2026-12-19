@@ -36,8 +36,14 @@ type StorageEngine struct {
 
 	compactQueued atomic.Bool // a goroutine is waiting to check the levels again
 
+	bgMu   sync.Mutex     // guards closed, and adding to bg
+	closed bool           // no more background work may start
+	bg     sync.WaitGroup // running background work
+
 	manifestMu sync.Mutex    // serializes manifest updates
 	flushedSeq atomic.Uint64 // highest seq written to an SSTable
+	prunedSeq  atomic.Uint64 // highest seq of a tombstone that compaction dropped
+	term       atomic.Value  // string; see Term
 
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
@@ -131,7 +137,7 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 
 	// Finish flushes that were pending when the process stopped.
 	if len(e.immutables) > 0 {
-		go func() { _ = e.flushImmutables() }()
+		e.background(func() { _ = e.flushImmutables() })
 	}
 	return e, nil
 }
@@ -160,6 +166,10 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 	}
 
 	// Step 1: Recover SSTable state.
+	m, err := readManifest(dir)
+	if err != nil {
+		return nil, fmt.Errorf("rebuildEngine: %w", err)
+	}
 	ssts, maxSstSeq, maxSstFilenum, err := rebuildSstables(dir, l0Capacity, growthFactor, crcTable)
 	if err != nil {
 		return nil, fmt.Errorf("rebuildEngine: rebuildSstables: %w", err)
@@ -255,6 +265,12 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		// mu and compacting are ready to use with their zero values
 	}
 	e.flushedSeq.Store(maxSstSeq)
+	if m != nil {
+		e.prunedSeq.Store(m.PrunedSeq)
+		e.term.Store(m.Term)
+	} else {
+		e.prunedSeq.Store(maxSstSeq) // unknown, so assume the worst
+	}
 
 	// The counts are not stored, so take them from the data.
 	err = e.Scan(func(key string, value []byte) error {
@@ -428,6 +444,31 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 	BACKGROUND METHODS
 ==================================================================================== */
 
+// background runs f in a goroutine that Close waits for. After Close it does
+// nothing.
+func (e *StorageEngine) background(f func()) {
+	e.bgMu.Lock()
+	defer e.bgMu.Unlock()
+	if e.closed {
+		return
+	}
+	e.bg.Add(1)
+	go func() {
+		defer e.bg.Done()
+		f()
+	}()
+}
+
+// Close waits for running flushes and compactions and starts no new ones, so
+// nothing touches the engine's files afterwards. Writes not yet in an SSTable are
+// safe in the WAL. The engine must not be written to after Close.
+func (e *StorageEngine) Close() {
+	e.bgMu.Lock()
+	e.closed = true
+	e.bgMu.Unlock()
+	e.bg.Wait()
+}
+
 // rotateLocked freezes the active memlog and starts a new one. Callers hold e.mu.
 func (e *StorageEngine) rotateLocked() {
 	e.immutables = append(e.immutables, e.active)
@@ -504,7 +545,7 @@ func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
 	e.flushRuns.Add(1)
 
 	// Step 5: Compact in the background if a level is now over capacity
-	go e.compactLevels()
+	e.background(e.compactLevels)
 
 	return nil
 }
@@ -547,13 +588,13 @@ func (e *StorageEngine) compactLater() {
 	if !e.compactQueued.CompareAndSwap(false, true) {
 		return
 	}
-	go func() {
+	e.background(func() {
 		for e.compacting.Load() {
 			time.Sleep(5 * time.Millisecond)
 		}
 		e.compactQueued.Store(false)
 		e.compactLevels()
-	}()
+	})
 }
 
 // compact merges an SSTable with overlapping SSTables from the next level to reclaim space and order data.
@@ -650,6 +691,9 @@ func (e *StorageEngine) mergeDown(srcSst *sst) error {
 			return err
 		}
 	}
+
+	// Raise prunedSeq before the swap, so nobody sees the new files without it.
+	e.raisePrunedSeq(src.prunedSeq)
 
 	// Step 3: Atomically swap old SSTs out and new SSTs in under a brief exclusive lock
 	e.sstables.mu.Lock()

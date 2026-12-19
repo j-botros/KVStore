@@ -128,10 +128,9 @@ type NodeClient interface {
 	ForwardPut(ctx context.Context, key string, value []byte) error
 	ForwardDelete(ctx context.Context, key string) error
 	ReplicateEntry(ctx context.Context, entry LogEntry) error
-	GetSeqNum(ctx context.Context) (uint64, error)
-	ReplaySnapshot(
-		ctx context.Context,
-		recoveringSeqNum uint64,
-		onChunk func(donorSeqNum uint64, entries []LogEntry, isLast bool) error,
-	) error
+
+	// Position returns how far the peer's copy of the shard has got.
+	Position(ctx context.Context) (Position, error)
+	// Replay asks the peer for what is missing from a copy at position from.
+	Replay(ctx context.Context, from Position, onChunk func(ReplayChunk) error) error
 }

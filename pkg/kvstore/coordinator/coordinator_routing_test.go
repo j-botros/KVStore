@@ -41,6 +41,7 @@ func openEngineHere(t *testing.T) *storageengine.StorageEngine {
 	if err != nil {
 		t.Fatalf("OpenStorageEngine: %v", err)
 	}
+	t.Cleanup(engine.Close)
 	return engine
 }
 
@@ -115,11 +116,11 @@ func (cc coordClient) ForwardDelete(ctx context.Context, key string) error {
 func (cc coordClient) ReplicateEntry(ctx context.Context, e LogEntry) error {
 	return cc.c.shards[0].ReplicateEntry(e)
 }
-func (cc coordClient) GetSeqNum(ctx context.Context) (uint64, error) {
-	return cc.c.shards[0].GetSeqNum(), nil
+func (cc coordClient) Position(context.Context) (Position, error) {
+	return cc.c.shards[0].Position(), nil
 }
-func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
-	return cc.c.shards[0].Replay(onChunk)
+func (cc coordClient) Replay(_ context.Context, from Position, onChunk func(ReplayChunk) error) error {
+	return cc.c.shards[0].Replay(from, onChunk)
 }
 
 func mustGet(t *testing.T, c *Coordinator, key string) string {
@@ -621,19 +622,19 @@ func TestSeqNum_PersistsAcrossRestart(t *testing.T) {
 }
 
 /* ====================================================================================
-	U2: ApplySnapshot
+	U2: applyChunk
 ==================================================================================== */
 
-func TestApplySnapshot_MultiChunk(t *testing.T) {
+func TestApplyChunk_MultiChunk(t *testing.T) {
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
 
-	if err := c.shards[0].ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}}, false); err != nil {
+	if err := c.shards[0].applyChunk(fullCopyChunk(0, []LogEntry{{Key: "a", Value: []byte("1")}, {Key: "b", Value: []byte("2")}}, false)); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.shards[0].GetSeqNum(); got != 0 {
 		t.Fatalf("seq after non-final chunk = %d, want 0", got)
 	}
-	if err := c.shards[0].ApplySnapshot(77, []LogEntry{{Key: "c", Value: []byte("3")}}, true); err != nil {
+	if err := c.shards[0].applyChunk(fullCopyChunk(77, []LogEntry{{Key: "c", Value: []byte("3")}}, true)); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.shards[0].GetSeqNum(); got != 77 {
@@ -646,9 +647,9 @@ func TestApplySnapshot_MultiChunk(t *testing.T) {
 	}
 }
 
-func TestApplySnapshot_EmptyFinalChunkSetsSeq(t *testing.T) {
+func TestApplyChunk_EmptyFinalChunkSetsSeq(t *testing.T) {
 	c, _ := newTestCoord(t, coordOpts{isLeader: false})
-	if err := c.shards[0].ApplySnapshot(9, nil, true); err != nil {
+	if err := c.shards[0].applyChunk(fullCopyChunk(9, nil, true)); err != nil {
 		t.Fatal(err)
 	}
 	if got := c.shards[0].GetSeqNum(); got != 9 {
@@ -755,16 +756,16 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 	}
 }
 
-// When the engine fails while receiving a snapshot, ApplySnapshot must return the
+// When the engine fails while receiving a snapshot, applyChunk must return the
 // error and the shard must keep its old data and sequence number. The engine is
 // made to fail by putting a file where the incoming snapshot's directory is.
-func TestApplySnapshot_EngineErrorKeepsOldData(t *testing.T) {
+func TestApplyChunk_EngineErrorKeepsOldData(t *testing.T) {
 	c, engine := newTestCoord(t, coordOpts{isLeader: false})
 	s := c.shards[0]
 	if err := engine.Put("a", []byte("old")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplySnapshot(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false); err != nil {
+	if err := s.applyChunk(fullCopyChunk(0, []LogEntry{{Key: "a", Value: []byte("1")}}, false)); err != nil {
 		t.Fatalf("first chunk: %v", err)
 	}
 	if err := os.RemoveAll("data/snapshot.tmp"); err != nil {
@@ -774,8 +775,8 @@ func TestApplySnapshot_EngineErrorKeepsOldData(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := s.ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true); err == nil {
-		t.Fatal("ApplySnapshot with failing engine: err = nil, want an error")
+	if err := s.applyChunk(fullCopyChunk(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true)); err == nil {
+		t.Fatal("applyChunk with failing engine: err = nil, want an error")
 	}
 	if got := s.GetSeqNum(); got != 1 {
 		t.Errorf("seq after failed snapshot = %d, want 1", got)
@@ -788,7 +789,7 @@ func TestApplySnapshot_EngineErrorKeepsOldData(t *testing.T) {
 	}
 
 	// The next attempt starts over and succeeds.
-	if err := s.ApplySnapshot(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true); err != nil {
+	if err := s.applyChunk(fullCopyChunk(42, []LogEntry{{Key: "b", Value: []byte("2")}}, true)); err != nil {
 		t.Fatalf("second attempt: %v", err)
 	}
 	if got := s.GetSeqNum(); got != 42 {
@@ -845,6 +846,7 @@ func TestCoordinator_MultiShard_RolesAndStateAreSeparate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(e.Close)
 		return e
 	}
 	ch := make(chan LogEntry, 4)

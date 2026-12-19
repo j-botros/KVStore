@@ -29,7 +29,7 @@ Bug numbers (B-n) match the tags in the test suites.
 
 ## 4. Replica recovery — `feature/4-replica-recovery`
 - [x] 4.1 Recovery reads a consistent view without blocking writes, in bounded batches
-- [ ] 4.2 Replay sends only missing entries when it can; terms detect diverged logs
+- [x] 4.2 Replay sends only missing entries when it can; terms detect diverged logs
 - [ ] 4.3 Nodes serve gRPC before recovering, and replicas catch up while running
 - [ ] 4.4 Values too large to replicate are refused instead of blocking the queue
 

@@ -100,8 +100,10 @@ func (f *fakeNode) ForwardDelete(ctx context.Context, key string) error {
 	return nil
 }
 func (f *fakeNode) ReplicateEntry(context.Context, coordinator.LogEntry) error { return nil }
-func (f *fakeNode) GetSeqNum(context.Context) (uint64, error)                  { return 0, nil }
-func (f *fakeNode) ReplaySnapshot(context.Context, uint64, func(uint64, []coordinator.LogEntry, bool) error) error {
+func (f *fakeNode) Position(context.Context) (coordinator.Position, error) {
+	return coordinator.Position{}, nil
+}
+func (f *fakeNode) Replay(context.Context, coordinator.Position, func(coordinator.ReplayChunk) error) error {
 	return nil
 }
 
@@ -145,6 +147,7 @@ func newServer(t *testing.T, o srvOpts) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(engine.Close)
 	coord := newSingleShard(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
 	to := defaultTimeouts
 	if o.timeouts != nil {

@@ -46,6 +46,7 @@ func openEngine(t *testing.T) *storageengine.StorageEngine {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	return e
 }
 
@@ -75,8 +76,10 @@ func (f *fakeNode) ForwardDelete(ctx context.Context, key string) error {
 	return nil
 }
 func (f *fakeNode) ReplicateEntry(context.Context, coordinator.LogEntry) error { return nil }
-func (f *fakeNode) GetSeqNum(context.Context) (uint64, error)                  { return 0, nil }
-func (f *fakeNode) ReplaySnapshot(context.Context, uint64, func(uint64, []coordinator.LogEntry, bool) error) error {
+func (f *fakeNode) Position(context.Context) (coordinator.Position, error) {
+	return coordinator.Position{}, nil
+}
+func (f *fakeNode) Replay(context.Context, coordinator.Position, func(coordinator.ReplayChunk) error) error {
 	return nil
 }
 
@@ -309,9 +312,9 @@ func TestGRPC_GetSeqNum(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seq, err := a.GetSeqNum(ctx)
-	if err != nil || seq != 3 {
-		t.Fatalf("GetSeqNum = (%d, %v), want 3", seq, err)
+	pos, err := a.Position(ctx)
+	if err != nil || pos.SeqNum != 3 {
+		t.Fatalf("Position = (%+v, %v), want seq 3", pos, err)
 	}
 	resp, err := raw.GetSeqNum(withShardID(ctx, "s1"), &GetSeqNumRequest{})
 	if err != nil || resp.NodeId != "node-under-test" {
@@ -395,13 +398,13 @@ func TestGRPC_ReplaySnapshot_Adapter(t *testing.T) {
 		var lastFlags []bool
 		var finalSeq uint64
 		got := 0
-		err := a.ReplaySnapshot(ctxT(t), 0, func(seq uint64, entries []coordinator.LogEntry, isLast bool) error {
-			sizes = append(sizes, len(entries))
-			lastFlags = append(lastFlags, isLast)
-			if isLast {
-				finalSeq = seq
+		err := a.Replay(ctxT(t), coordinator.Position{}, func(c coordinator.ReplayChunk) error {
+			sizes = append(sizes, len(c.Entries))
+			lastFlags = append(lastFlags, c.IsLast)
+			if c.IsLast {
+				finalSeq = c.Donor.SeqNum
 			}
-			got += len(entries)
+			got += len(c.Entries)
 			return nil
 		})
 		if err != nil {
@@ -418,7 +421,7 @@ func TestGRPC_ReplaySnapshot_Adapter(t *testing.T) {
 	t.Run("callback error stops", func(t *testing.T) {
 		stop := errors.New("stop")
 		calls := 0
-		err := a.ReplaySnapshot(ctxT(t), 0, func(uint64, []coordinator.LogEntry, bool) error {
+		err := a.Replay(ctxT(t), coordinator.Position{}, func(c coordinator.ReplayChunk) error {
 			calls++
 			return stop
 		})
@@ -433,7 +436,7 @@ func TestGRPC_ReplaySnapshot_Adapter(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		calls := 0
-		err := a.ReplaySnapshot(ctx, 0, func(uint64, []coordinator.LogEntry, bool) error {
+		err := a.Replay(ctx, coordinator.Position{}, func(c coordinator.ReplayChunk) error {
 			calls++
 			return nil
 		})
@@ -455,6 +458,7 @@ func TestGRPC_FollowerRecoversFromLeaderOverGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(engine.Close)
 	follower := newSingleShard(engine, coordinator.NewShardRouter(nil), leaderAdapter, "", "", false, nil)
 	if err := follower.RecoverIfNeeded(ctxT(t)); err != nil {
 		t.Fatalf("RecoverIfNeeded: %v", err)
@@ -483,6 +487,7 @@ func TestGRPC_ReplicationRPCs_AddressOneShard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(e.Close)
 		return coordinator.NewShard(coordinator.ShardConfig{ID: id, MinKey: minKey, MaxKey: maxKey, Engine: e})
 	}
 	coord := coordinator.NewCoordinator(coordinator.NewShardRouter(nil), newShard("low", "", "M"), newShard("high", "M", ""))
@@ -494,15 +499,15 @@ func TestGRPC_ReplicationRPCs_AddressOneShard(t *testing.T) {
 	}
 	for id, want := range map[string]int{"low": 0, "high": 1} {
 		got := 0
-		err := a.ForShard(id).ReplaySnapshot(ctx, 0, func(_ uint64, entries []coordinator.LogEntry, _ bool) error {
-			got += len(entries)
+		err := a.ForShard(id).Replay(ctx, coordinator.Position{}, func(c coordinator.ReplayChunk) error {
+			got += len(c.Entries)
 			return nil
 		})
 		if err != nil || got != want {
 			t.Errorf("shard %s holds %d entries (err %v), want %d", id, got, err, want)
 		}
 	}
-	if _, err := a.ForShard("nope").GetSeqNum(ctx); status.Code(err) != codes.FailedPrecondition {
+	if _, err := a.ForShard("nope").Position(ctx); status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("GetSeqNum on an unknown shard = %v, want FailedPrecondition", err)
 	}
 }
@@ -513,6 +518,7 @@ func TestGRPC_ReplicateEntry_ChecksSender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(e.Close)
 	coord := coordinator.NewCoordinator(coordinator.NewShardRouter(nil),
 		coordinator.NewShard(coordinator.ShardConfig{ID: "s1", LeaderID: "n1", Engine: e}))
 	a, _ := serve(t, "n2", coord)
@@ -537,11 +543,70 @@ func TestGRPC_Replay_LargeValues(t *testing.T) {
 		}
 	}
 	got := 0
-	err := a.ReplaySnapshot(ctxT(t), 0, func(_ uint64, entries []coordinator.LogEntry, _ bool) error {
-		got += len(entries)
+	err := a.Replay(ctxT(t), coordinator.Position{}, func(c coordinator.ReplayChunk) error {
+		got += len(c.Entries)
 		return nil
 	})
 	if err != nil || got != n {
 		t.Errorf("received %d entries (err %v), want %d", got, err, n)
 	}
+}
+
+// Deltas, deletions and terms must survive the trip over the wire.
+func TestGRPC_DeltaRecovery(t *testing.T) {
+	open := func() *storageengine.StorageEngine {
+		e, err := storageengine.OpenStorageEngine(t.TempDir(), 64<<20, 64<<20, 4096, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(e.Close)
+		return e
+	}
+	ctx := ctxT(t)
+	leader := newSingleShard(open(), coordinator.NewShardRouter(nil), nil, "", "", true, nil)
+	if err := leader.RecoverIfNeeded(ctx); err != nil { // sets the term
+		t.Fatal(err)
+	}
+	seed(t, leader, 50)
+	a, _ := serve(t, "leader", leader)
+	var deltas []bool
+	tap := &tapNode{NodeClientAdapter: a, onChunk: func(c coordinator.ReplayChunk) { deltas = append(deltas, c.Delta) }}
+	follower := newSingleShard(open(), coordinator.NewShardRouter(nil), tap, "", "", false, nil)
+	if err := follower.RecoverIfNeeded(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := leader.Delete(ctx, "key-00007"); err != nil {
+		t.Fatal(err)
+	}
+	if err := leader.Put(ctx, "new", []byte("v")); err != nil {
+		t.Fatal(err)
+	}
+	if err := follower.RecoverIfNeeded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(deltas) != "[false true]" {
+		t.Errorf("delta flags = %v, want a full copy and then a delta", deltas)
+	}
+	if got, want := mustShard(t, follower).Position(), mustShard(t, leader).Position(); got != want || want.Term == "" {
+		t.Errorf("follower at %+v, leader at %+v", got, want)
+	}
+	if _, err := follower.Get(ctx, "key-00007"); !errors.Is(err, coordinator.ErrNotFound) {
+		t.Errorf("Get(deleted) err = %v, want ErrNotFound", err)
+	}
+	if v, err := follower.Get(ctx, "new"); err != nil || string(v) != "v" {
+		t.Errorf("Get(new) = (%q, %v)", v, err)
+	}
+}
+
+type tapNode struct {
+	*NodeClientAdapter
+	onChunk func(coordinator.ReplayChunk)
+}
+
+func (n *tapNode) Replay(ctx context.Context, from coordinator.Position, onChunk func(coordinator.ReplayChunk) error) error {
+	return n.NodeClientAdapter.Replay(ctx, from, func(c coordinator.ReplayChunk) error {
+		n.onChunk(c)
+		return onChunk(c)
+	})
 }
