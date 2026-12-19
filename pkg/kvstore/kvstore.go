@@ -1,11 +1,14 @@
 package kvstore
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"time"
 
 	grpcInterface "kvstore/pkg/kvstore/interface/grpc"
 	ctrl "kvstore/pkg/kvstore/interface/http"
@@ -29,9 +32,13 @@ func NewKVStore(storeCtrl *ctrl.StoreController, monitoringCtrl *ctrl.Monitoring
 	}
 }
 
-// Start runs the gRPC server, then beforeHTTP, then the HTTP server. It returns
-// when the HTTP server stops.
-func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) error {
+// shutdownTimeout bounds how long each server waits for running requests.
+const shutdownTimeout = 10 * time.Second
+
+// Start runs the gRPC server, then beforeHTTP, then the HTTP server. When ctx ends
+// it stops accepting requests, finishes the running ones and returns nil. It
+// returns an error if a server fails.
+func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, beforeHTTP func()) error {
 	// 1. Start the gRPC server in a background goroutine
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", grpcPort))
 	if err != nil {
@@ -41,12 +48,14 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 	grpcServer := grpc.NewServer(grpcInterface.ServerOptions()...)
 	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
 
+	failed := make(chan error, 2)
 	go func() {
 		slog.Info("gRPC server listening", "port", grpcPort)
 		if err := grpcServer.Serve(lis); err != nil {
-			slog.Error("gRPC server failed", "error", err)
+			failed <- fmt.Errorf("gRPC server: %w", err)
 		}
 	}()
+	defer stopGRPC(grpcServer)
 
 	beforeHTTP()
 
@@ -75,8 +84,35 @@ func (kvstore *KVStore) Start(httpPort int, grpcPort int, beforeHTTP func()) err
 		})
 	})
 
-	// 3. Start the blocking HTTP server
-	addr := fmt.Sprintf(":%d", httpPort)
-	slog.Info("HTTP server listening", "port", httpPort)
-	return http.ListenAndServe(addr, mux)
+	// 3. Start the HTTP server and wait until the node has to stop
+	server := &http.Server{Addr: fmt.Sprintf(":%d", httpPort), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		slog.Info("HTTP server listening", "port", httpPort)
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			failed <- fmt.Errorf("HTTP server: %w", err)
+		}
+	}()
+
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+
+	// Client requests may still need the gRPC side, so that stops last.
+	slog.Info("shutting down")
+	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := server.Shutdown(stopCtx); err != nil {
+		slog.Warn("client requests were cut off", "error", err)
+	}
+	return nil
+}
+
+// stopGRPC lets running calls finish, but not for longer than shutdownTimeout: a
+// peer may be in the middle of copying a whole shard, and will start over.
+func stopGRPC(s *grpc.Server) {
+	timer := time.AfterFunc(shutdownTimeout, s.Stop)
+	defer timer.Stop()
+	s.GracefulStop()
 }

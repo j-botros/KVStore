@@ -3,9 +3,15 @@
 package integration
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // I8: running as a container would.
@@ -44,4 +50,63 @@ func TestI8_IdentityFromEnvironment(t *testing.T) {
 func replaceNodeID(t *testing.T, cfg, id string) []byte {
 	t.Helper()
 	return []byte(replaceLine(t, cfg, "node_id:", "  node_id: "+id))
+}
+
+// SIGTERM must let running requests finish, then exit with status 0, and lose no
+// acknowledged write.
+func TestI8_GracefulShutdown(t *testing.T) {
+	requireBoot(t)
+	c := newCluster(t, topoSingle(), defaultOpts())
+	c.startAll()
+	c.settle("")
+	leader := c.node("n0")
+
+	var mu sync.Mutex
+	want := map[string]string{}
+	var wg sync.WaitGroup
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				k := fmt.Sprintf("gs%d-%04d", w, i)
+				r, err := leader.put(k, "v")
+				if err != nil {
+					// A new connection may be refused, but a request that was accepted
+					// must not be cut off.
+					if !errors.Is(err, syscall.ECONNREFUSED) {
+						t.Errorf("PUT during shutdown: %v", err)
+					}
+					return
+				}
+				if r.status != http.StatusOK {
+					t.Errorf("PUT during shutdown: %v", r)
+					return
+				}
+				mu.Lock()
+				want[k] = "v"
+				mu.Unlock()
+			}
+		}()
+	}
+	time.Sleep(300 * time.Millisecond)
+	leader.signal(syscall.SIGTERM)
+	if !leader.waitExit(15 * time.Second) {
+		t.Fatal("still running 15s after SIGTERM")
+	}
+	wg.Wait()
+	if err := leader.exitErr(); err == nil || err.Error() != "exited with status 0" {
+		t.Errorf("exit = %v, want status 0", err)
+	}
+	if len(want) == 0 {
+		t.Fatal("no write succeeded before the shutdown")
+	}
+
+	c.startNode(leader)
+	for k := range want {
+		if err := leader.hasValue(k, "v"); err != nil {
+			t.Errorf("acknowledged write after restart: %v", err)
+		}
+	}
+	c.settle("")
 }
