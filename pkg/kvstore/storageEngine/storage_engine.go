@@ -1,17 +1,20 @@
 package storageengine
 
 import (
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // StorageEngine represents the main database engine handling all key-value operations.
@@ -30,11 +33,18 @@ type StorageEngine struct {
 	sstables   *sstables
 
 	mu         sync.RWMutex // guards active, immutables, nextSeq, nextFileNumber
+	flushMu    sync.Mutex   // serializes flushes, so SSTables reach L0 oldest first
 	compacting atomic.Bool  // serializes Compact; allows concurrent Flush calls
+
+	compactQueued atomic.Bool // a goroutine is waiting to check the levels again
+
+	manifestMu sync.Mutex    // serializes manifest updates
+	flushedSeq atomic.Uint64 // highest seq written to an SSTable
 
 	compactionRuns atomic.Uint64
 	flushRuns      atomic.Uint64
-	keysTotal      atomic.Int64
+	keysTotal      atomic.Int64 // live keys
+	dataBytes      atomic.Int64 // total size of live keys and values
 }
 
 // newStorageEngine creates a fresh storage engine with empty data directories.
@@ -69,7 +79,7 @@ func newStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capa
 		crcTable:    crcTable,
 
 		nextFileNumber: nextFileNumber,
-		nextSeq:        0,
+		nextSeq:        1, // 0 means "nothing written yet"
 
 		active:     ml,
 		immutables: make([]*memlog, 0),
@@ -116,7 +126,16 @@ func OpenStorageEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Cap
 	}
 
 	// Existing data directory found — attempt recovery.
-	return rebuildEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor)
+	e, err := rebuildEngine(dir, memCapacity, sstCapacity, l0Capacity, growthFactor)
+	if err != nil {
+		return nil, err
+	}
+
+	// Finish flushes that were pending when the process stopped.
+	if len(e.immutables) > 0 {
+		go func() { _ = e.flushImmutables() }()
+	}
+	return e, nil
 }
 
 // rebuildEngine recovers the state of the storage engine from existing SSTables and WAL files.
@@ -172,6 +191,11 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		if err != nil {
 			return nil, fmt.Errorf("rebuildEngine: replayWal(%d): %w", logNum, err)
 		}
+		if ml.memtable.numKeys == 0 && logNum != logNums[len(logNums)-1] {
+			// Already flushed; the crash came just before the WAL was deleted.
+			_ = os.Remove(ml.wal.path())
+			continue
+		}
 		memlogs = append(memlogs, ml)
 	}
 
@@ -212,7 +236,7 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		immutables = make([]*memlog, 0)
 	}
 
-	return &StorageEngine{
+	e := &StorageEngine{
 		dir:         dir,
 		memCapacity: memCapacity,
 		sstCapacity: sstCapacity,
@@ -226,7 +250,19 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		sstables:   ssts,
 
 		// mu and compacting are ready to use with their zero values
-	}, nil
+	}
+	e.flushedSeq.Store(maxSstSeq)
+
+	// The counts are not stored, so take them from the data.
+	err = e.Scan(func(key string, value []byte) error {
+		e.keysTotal.Add(1)
+		e.dataBytes.Add(int64(len(key) + len(value)))
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rebuildEngine: count keys: %w", err)
+	}
+	return e, nil
 }
 
 // memlog represents a paired in-memory store (memtable) and its corresponding Write-Ahead Log (WAL).
@@ -275,23 +311,22 @@ func (e *StorageEngine) Get(key string) (value []byte, err error) {
 	// Concurrent Reads allowed; No Writes during Reads
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	return e.getLocked(key)
+}
 
-	// Search active Memtable for key-value
-	value, err = e.active.memtable.get(key)
-	if err == nil {
-		return value, nil
-	} else if err != ErrKeyNotFound {
-		return nil, err
+// getLocked is Get for callers that hold e.mu.
+func (e *StorageEngine) getLocked(key string) (value []byte, err error) {
+	// Search the memtables from newest to oldest. The first entry found decides,
+	// even if it is a tombstone.
+	n := e.active.memtable.find(key)
+	for i := len(e.immutables) - 1; n == nil && i >= 0; i-- {
+		n = e.immutables[i].memtable.find(key)
 	}
-
-	// Search immutable Memtables from newest to oldest
-	for i := len(e.immutables) - 1; i >= 0; i-- {
-		value, err = e.immutables[i].memtable.get(key)
-		if err == nil {
-			return value, nil
-		} else if err != ErrKeyNotFound {
-			return nil, err
+	if n != nil {
+		if n.tombstone {
+			return nil, ErrKeyNotFound
 		}
+		return n.value, nil
 	}
 
 	// Search SSTables for key-value
@@ -315,9 +350,12 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	old, err := e.getLocked(key)
+	isNew := errors.Is(err, ErrKeyNotFound) // an unreadable old value can still be replaced
+
 	seq := e.nextSeq
 	// Update WAL
-	err := e.active.wal.writeLog(key, value, false, seq)
+	err = e.active.wal.writeLog(key, value, false, seq)
 	if err != nil {
 		return err
 	}
@@ -325,11 +363,17 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 
 	// Push to Memtable
 	e.active.memtable.insert(key, value, seq)
-	e.keysTotal.Add(1)
+	if isNew {
+		e.keysTotal.Add(1)
+		e.dataBytes.Add(int64(len(key) + len(value)))
+	} else {
+		e.dataBytes.Add(int64(len(value) - len(old)))
+	}
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
-		go func() { _ = e.flush() }()
+		e.rotateLocked()
+		go func() { _ = e.flushImmutables() }()
 	}
 
 	return nil
@@ -344,15 +388,21 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 //   - error: An error if the deletion operation fails.
 //
 // Errors:
+//   - ErrKeyNotFound: Thrown if the key does not exist. Nothing is written.
 //   - Throws errors if writing the tombstone to the WAL fails.
 func (e *StorageEngine) Delete(key string) error {
 	// No concurrent Writes allowed; No Reads during Writes
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	old, err := e.getLocked(key)
+	if err != nil {
+		return err
+	}
+
 	seq := e.nextSeq
 	// Update WAL
-	err := e.active.wal.writeLog(key, []byte{}, true, seq)
+	err = e.active.wal.writeLog(key, []byte{}, true, seq)
 	if err != nil {
 		return err
 	}
@@ -361,10 +411,12 @@ func (e *StorageEngine) Delete(key string) error {
 	// Delete from Memtable
 	e.active.memtable.delete(key, seq)
 	e.keysTotal.Add(-1)
+	e.dataBytes.Add(-int64(len(key) + len(old)))
 
 	// Flush if Memtable is full
 	if e.active.memtable.sizeBytes >= e.memCapacity {
-		go func() { _ = e.flush() }()
+		e.rotateLocked()
+		go func() { _ = e.flushImmutables() }()
 	}
 
 	return nil
@@ -487,15 +539,16 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 		}
 	}
 
-	// Snapshot SST metadata under sstables read lock, then open files without it.
+	// Open the files under the sstables read lock, so a compaction cannot delete
+	// one first. Once open, a file stays readable even after it is deleted.
 	e.sstables.mu.RLock()
+	defer e.sstables.mu.RUnlock()
 	var sstPtrs []*sst
 	for _, lvl := range e.sstables.levels {
 		for _, s := range lvl.sstList {
 			sstPtrs = append(sstPtrs, s)
 		}
 	}
-	e.sstables.mu.RUnlock()
 
 	allSsts := make([]*sstIter, 0, len(sstPtrs))
 	for _, s := range sstPtrs {
@@ -605,7 +658,14 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 	BACKGROUND METHODS
 ==================================================================================== */
 
-// flush moves the active memtable to immutables, writes it to an SSTable, and cleans up the WAL.
+// rotateLocked freezes the active memlog and starts a new one. Callers hold e.mu.
+func (e *StorageEngine) rotateLocked() {
+	e.immutables = append(e.immutables, e.active)
+	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
+	e.nextFileNumber++
+}
+
+// flush writes all in-memory data to SSTables. An empty memtable is a no-op.
 //
 // Parameters:
 //   - None
@@ -616,57 +676,118 @@ func (e *StorageEngine) Scan(yield func(key string, value []byte) error) error {
 // Errors:
 //   - Throws errors if the SSTable file write fails during flush.
 func (e *StorageEngine) flush() error {
-	// Step 1: Rotate active memlog to immutables under write lock
 	e.mu.Lock()
-	ml := e.active
-	e.immutables = append(e.immutables, ml)
-
-	fileNum := e.nextFileNumber
-	e.nextFileNumber++
-	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
-	e.nextFileNumber++
+	if e.active.memtable.numKeys > 0 {
+		e.rotateLocked()
+	}
 	e.mu.Unlock()
+	return e.flushImmutables()
+}
 
-	// Step 2: Serialize the frozen memtable to disk (no lock held)
-	err := e.sstables.flush(fileNum, ml.memtable)
-	if err != nil {
-		log.Printf("flush error: failed to write SSTable for filenum %d: %v", fileNum, err)
+// flushImmutables writes every frozen memtable to L0, oldest first. If one fails
+// it stays in memory and in its WAL, and the next flush tries it again.
+func (e *StorageEngine) flushImmutables() error {
+	e.flushMu.Lock()
+	defer e.flushMu.Unlock()
+	for {
+		e.mu.Lock()
+		if len(e.immutables) == 0 {
+			e.mu.Unlock()
+			return nil
+		}
+		ml := e.immutables[0]
+		fileNum := e.nextFileNumber
+		e.nextFileNumber++
+		e.mu.Unlock()
+
+		if err := e.flushMemlog(fileNum, ml); err != nil {
+			log.Printf("flush error: failed to write SSTable for filenum %d: %v", fileNum, err)
+			return err
+		}
+	}
+}
+
+// flushMemlog writes the oldest frozen memlog to an SSTable and drops its WAL.
+// Callers hold flushMu.
+func (e *StorageEngine) flushMemlog(fileNum uint64, ml *memlog) error {
+	// Step 1: Serialize the frozen memtable to disk (no lock held)
+	if ml.memtable.numKeys > 0 {
+		if err := e.sstables.flush(fileNum, ml.memtable); err != nil {
+			return err
+		}
+	}
+
+	// Step 2: Record the SSTable. Until this succeeds the WAL must stay.
+	e.flushedSeq.Store(max(e.flushedSeq.Load(), ml.wal.lastSeq))
+	if err := e.saveManifest(); err != nil {
 		return err
 	}
 
-	// Step 3: Remove the now-flushed memlog from immutables under write lock
+	// Step 3: Drop the memlog now that the SSTable serves its data
 	e.mu.Lock()
-	for i, current := range e.immutables {
-		if current == ml {
-			e.immutables[i] = nil // prevent memory leak
-			e.immutables = append(e.immutables[:i], e.immutables[i+1:]...)
-			break
-		}
-	}
+	e.immutables = slices.Delete(e.immutables, 0, 1)
 	e.mu.Unlock()
 
-	// Step 4: Delete the WAL file (no lock needed; file is private to this flush)
+	// Step 4: Delete the WAL file (no lock needed; nothing appends to it anymore)
 	_ = os.Remove(ml.wal.path())
 
-	// Step 5: Check if L0 is over capacity and trigger background compaction
-	e.sstables.mu.RLock()
-	shouldCompact := e.sstables.levels[0].sizeBytes >= e.sstables.levels[0].capacityBytes
-	var compactSrc *sst
-	if shouldCompact && len(e.sstables.levels[0].sstList) > 0 {
-		compactSrc = e.sstables.levels[0].sstList[0]
-	}
-	e.sstables.mu.RUnlock()
-
-	if compactSrc != nil {
-		go func() { _ = e.compact(compactSrc) }()
-	}
-
 	e.flushRuns.Add(1)
+
+	// Step 5: Compact in the background if a level is now over capacity
+	go e.compactLevels()
 
 	return nil
 }
 
+// compactLevels compacts until no level is over capacity.
+func (e *StorageEngine) compactLevels() {
+	for {
+		src := e.nextCompaction()
+		if src == nil {
+			return
+		}
+		ran, err := e.tryCompact(src)
+		if err != nil {
+			log.Printf("compaction error: level %d, filenum %d: %v", src.level, src.filenum, err)
+			return // retried after the next flush
+		}
+		if !ran {
+			e.compactLater()
+			return
+		}
+	}
+}
+
+// nextCompaction picks an SSTable from the first level over capacity, or returns
+// nil if none is. In level 0 that is the oldest one.
+func (e *StorageEngine) nextCompaction() *sst {
+	e.sstables.mu.RLock()
+	defer e.sstables.mu.RUnlock()
+	for _, l := range e.sstables.levels {
+		if l.sizeBytes >= l.capacityBytes && len(l.sstList) > 0 {
+			return l.sstList[0]
+		}
+	}
+	return nil
+}
+
+// compactLater checks the levels again once the running compaction ends. One
+// waiter is enough, however many triggers arrive meanwhile.
+func (e *StorageEngine) compactLater() {
+	if !e.compactQueued.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for e.compacting.Load() {
+			time.Sleep(5 * time.Millisecond)
+		}
+		e.compactQueued.Store(false)
+		e.compactLevels()
+	}()
+}
+
 // compact merges an SSTable with overlapping SSTables from the next level to reclaim space and order data.
+// If another compaction is running it returns at once, and the levels are checked again afterwards.
 //
 // Parameters:
 //   - srcSst (*sst): The SSTable to compact into the next level.
@@ -678,18 +799,34 @@ func (e *StorageEngine) flush() error {
 //   - ErrLvlNotFound: Thrown if the source SSTable's level doesn't exist.
 //   - Throws errors for I/O issues during file opening, reading, or writing.
 func (e *StorageEngine) compact(srcSst *sst) error {
-	// Serialization guard: only one compaction at a time
+	ran, err := e.tryCompact(srcSst)
+	if !ran {
+		e.compactLater()
+	}
+	return err
+}
+
+// tryCompact runs one compaction, or reports ran=false if another is in progress.
+func (e *StorageEngine) tryCompact(srcSst *sst) (ran bool, err error) {
 	if !e.compacting.CompareAndSwap(false, true) {
-		return nil
+		return false, nil
 	}
 	defer e.compacting.Store(false)
+	return true, e.mergeDown(srcSst)
+}
 
+// mergeDown does the work of compact. Only one may run at a time.
+func (e *StorageEngine) mergeDown(srcSst *sst) error {
 	// Step 1: Snapshot metadata under a brief exclusive lock
 	e.sstables.mu.Lock()
 	lvlIdx := srcSst.level
 	if lvlIdx >= len(e.sstables.levels) {
 		e.sstables.mu.Unlock()
 		return ErrLvlNotFound
+	}
+	if !slices.Contains(e.sstables.levels[lvlIdx].sstList, srcSst) {
+		e.sstables.mu.Unlock()
+		return nil // an earlier compaction already merged it
 	}
 	if lvlIdx+1 >= len(e.sstables.levels) {
 		curCapacity := e.sstables.levels[lvlIdx].capacityBytes
@@ -729,12 +866,17 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 
 		err := out.compact(src, isLastLevel)
 		if err == ErrCompactionDone {
-			newSsts = append(newSsts, out)
+			if out.index != nil { // nil when no entries were left to write
+				newSsts = append(newSsts, out)
+			}
 			break
 		} else if err == ErrCompactionFull {
 			newSsts = append(newSsts, out)
 			continue
 		} else {
+			for _, s := range newSsts {
+				os.Remove(s.path())
+			}
 			return err
 		}
 	}
@@ -765,28 +907,24 @@ func (e *StorageEngine) compact(srcSst *sst) error {
 		}
 	}
 
-	shouldCompactNext := nextLvl.sizeBytes >= nextLvl.capacityBytes
-	var nextSrc *sst
-	if shouldCompactNext && len(nextLvl.sstList) > 0 {
-		nextSrc = nextLvl.sstList[0]
-	}
 	e.sstables.mu.Unlock()
 
 	// Release read locks and files before taking write locks for deletion
 	src.close()
 	src = nil
 
-	// Step 4: Delete old SST files under per-SST exclusive lock
+	// Step 4: Record the new set of files. If that fails, keep the old files: the
+	// manifest on disk still lists them and not the new ones.
+	if err := e.saveManifest(); err != nil {
+		return err
+	}
+
+	// Step 5: Delete old SST files under per-SST exclusive lock
 	allOld := append([]*sst{srcSst}, overlapping...)
 	for _, s := range allOld {
 		s.mu.Lock()
 		os.Remove(s.path())
 		s.mu.Unlock()
-	}
-
-	// Step 5: Cascade compaction to the next level if it's now over capacity
-	if nextSrc != nil {
-		go func() { _ = e.compact(nextSrc) }()
 	}
 
 	e.compactionRuns.Add(1)
@@ -800,6 +938,7 @@ type StorageEngineStats struct {
 	WalSizeBytes          uint64
 	SstableDiskUsageBytes uint64
 	KeysTotal             int64
+	DataBytes             int64 // total size of live keys and values
 	CompactionRunsTotal   uint64
 	FlushRunsTotal        uint64
 }
@@ -825,6 +964,7 @@ func (e *StorageEngine) Stats() StorageEngineStats {
 		WalSizeBytes:          walSize,
 		SstableDiskUsageBytes: sstSize,
 		KeysTotal:             e.keysTotal.Load(),
+		DataBytes:             e.dataBytes.Load(),
 		CompactionRunsTotal:   e.compactionRuns.Load(),
 		FlushRunsTotal:        e.flushRuns.Load(),
 	}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -81,6 +82,15 @@ func (l *level) sortByStartKey() {
 	})
 }
 
+// sortByAge sorts the level from oldest to newest data. Level 0 must keep this
+// order: its SSTables overlap, and compacting a newer one before an older one
+// would leave the stale value on top.
+func (l *level) sortByAge() {
+	sort.Slice(l.sstList, func(i, j int) bool {
+		return l.sstList[i].lastSeq < l.sstList[j].lastSeq
+	})
+}
+
 // sstables represents the manager for all Sorted String Tables (SSTables) in the LSM tree.
 // It is used in the storage engine to handle reads from disk, flushes from the memtable, and background compactions.
 type sstables struct {
@@ -132,9 +142,13 @@ func newSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc3
 //   - ErrKeyNotFound: Thrown when the key does not exist or has a tombstone in the SSTables.
 //   - Other errors from underlying file reads or searches.
 func (sstables *sstables) get(key string) (value []byte, err error) {
-	// Step 1: snapshot candidate SST pointers under a brief read lock.
-	// Holding the lock only for pointer copies, not for any disk I/O.
+	// Hold the read lock for the whole lookup. A compaction needs the write lock
+	// to retire its inputs and deletes their files only after that, so no file
+	// chosen here can disappear before it is read.
 	sstables.mu.RLock()
+	defer sstables.mu.RUnlock()
+
+	// Step 1: collect the SSTs whose key range covers the target.
 
 	// Level 0: SSTs may overlap — collect all whose key range covers the target.
 	var l0Candidates []*sst
@@ -155,16 +169,13 @@ func (sstables *sstables) get(key string) (value []byte, err error) {
 		}
 	}
 
-	sstables.mu.RUnlock()
-
 	// Step 2: read each candidate file individually under its own per-SST lock
 
 	// Level 0: search all candidates and pick the entry with the highest seq.
-	seq := uint64(0)
-	tombstone := false
+	var newest *entry
 	for _, s := range l0Candidates {
 		s.mu.RLock()
-		entry, err := s.search(key)
+		found, err := s.search(key)
 		s.mu.RUnlock()
 
 		if err == ErrKeyNotFound {
@@ -173,17 +184,16 @@ func (sstables *sstables) get(key string) (value []byte, err error) {
 			return nil, err
 		}
 
-		if entry.seq >= seq {
-			seq = entry.seq
-			value = entry.value
-			tombstone = entry.tombstone
+		if newest == nil || found.seq >= newest.seq {
+			newest = found
 		}
 	}
 
-	if tombstone {
-		return nil, ErrKeyNotFound
-	} else if value != nil {
-		return value, nil
+	if newest != nil {
+		if newest.tombstone {
+			return nil, ErrKeyNotFound
+		}
+		return newest.value, nil
 	}
 
 	// Level 1+: first match wins.
@@ -342,11 +352,9 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 		return nil, err
 	}
 
-	sstFile, err := os.OpenFile(
-		filename,
-		os.O_APPEND|os.O_CREATE|os.O_WRONLY,
-		0644,
-	)
+	// Write to a temp file, so a crash cannot leave a partial SSTable
+	tmpname := filename + tmpSuffix
+	sstFile, err := os.Create(tmpname)
 	if err != nil {
 		return nil, err
 	}
@@ -461,13 +469,18 @@ func newSstFromMemtable(dir string, filenum uint64, memtable *memtable, crcTable
 	// Write entire SSTable to disk in one call, then sync once
 	if _, err := sstFile.Write(fileBuffer.Bytes()); err != nil {
 		sstFile.Close()
-		os.Remove(filename)
+		os.Remove(tmpname)
 		return nil, err
 	}
 
 	if err := sstFile.Sync(); err != nil {
 		sstFile.Close()
-		os.Remove(filename)
+		os.Remove(tmpname)
+		return nil, err
+	}
+
+	if err := commitFile(filename); err != nil {
+		os.Remove(tmpname)
 		return nil, err
 	}
 
@@ -571,7 +584,7 @@ func newCompactionWriter(s *sst) (*compactionWriter, error) {
 		return nil, err
 	}
 
-	f, err := os.OpenFile(filename, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	f, err := os.Create(filename + tmpSuffix)
 	if err != nil {
 		return nil, err
 	}
@@ -704,7 +717,10 @@ func (cw *compactionWriter) finalize() error {
 	if err := cw.outFile.Sync(); err != nil {
 		return err
 	}
-	return cw.outFile.Close()
+	if err := cw.outFile.Close(); err != nil {
+		return err
+	}
+	return commitFile(cw.filename)
 }
 
 // abort cancels the compaction process, closes the file, and deletes the incomplete file.
@@ -719,7 +735,7 @@ func (cw *compactionWriter) finalize() error {
 //   - None
 func (cw *compactionWriter) abort() {
 	cw.outFile.Close()
-	os.Remove(cw.filename)
+	os.Remove(cw.filename + tmpSuffix)
 }
 
 /* ====================================================================================
@@ -859,46 +875,35 @@ func (src *compactionSrc) openOverlap(i int) error {
 	return nil
 }
 
-// nextOverlapEntry reads the next entry from the current overlap SST.
-// When it is exhausted, it transparently advances to the next overlap SST.
-// Returns nil when all overlap SSTs are exhausted.
-//
-// Parameters:
-//   - None
-//
-// Returns:
-//   - *entry: The next entry from the overlapping SSTables, or nil if none are left.
-//
-// Errors:
-//   - None (errors during file reading may lead to exhausting the current overlap prematurely).
-func (src *compactionSrc) nextOverlapEntry() *entry {
-	e, err := readEntry(src.overlapRdr, src.crcTable)
-	if err == nil {
-		return e
+// nextSrc loads the next entry of Stream A, or nil at its end.
+func (src *compactionSrc) nextSrc() error {
+	e, err := readEntry(src.srcRdr, src.crcTable)
+	if err != nil && err != ErrEntryNotFound {
+		return fmt.Errorf("compaction: read %s: %w", src.srcSst.path(), err)
 	}
-	// Current overlap SST exhausted — open the next one
-	for next := src.overlapIdx + 1; next < len(src.overlapping); next++ {
-		if err := src.openOverlap(next); err != nil {
-			return nil
-		}
-		// openOverlap already set overlapHead to the first entry.
-		// Return that entry and load the following one into overlapHead.
-		if src.overlapHead != nil {
-			first := src.overlapHead
-			next, err := readEntry(src.overlapRdr, src.crcTable)
-			if err != nil {
-				src.overlapHead = nil
-			} else {
-				src.overlapHead = next
-			}
-			return first
+	src.srcHead = e
+	return nil
+}
+
+// nextOverlap loads the next entry of Stream B, moving on to the next
+// overlapping SST when one ends, or nil when all have ended.
+func (src *compactionSrc) nextOverlap() error {
+	e, err := readEntry(src.overlapRdr, src.crcTable)
+	if err != nil && err != ErrEntryNotFound {
+		return fmt.Errorf("compaction: read %s: %w", src.overlapping[src.overlapIdx].path(), err)
+	}
+	src.overlapHead = e
+	for src.overlapHead == nil && src.overlapIdx+1 < len(src.overlapping) {
+		if err := src.openOverlap(src.overlapIdx + 1); err != nil { // loads its first entry
+			return err
 		}
 	}
 	return nil
 }
 
-// advance selects the next entry to write via 2-pointer comparison.
-// Sets src.pending and returns ErrCompactionDone when both streams are exhausted.
+// advance selects the next entry to write via 2-pointer comparison and stores it
+// in src.pending. When both streams hold a key, the higher seq wins and the other
+// entry is discarded.
 //
 // Parameters:
 //   - None
@@ -908,6 +913,8 @@ func (src *compactionSrc) nextOverlapEntry() *entry {
 //
 // Errors:
 //   - ErrCompactionDone: Thrown to indicate no more entries are left to process.
+//   - Throws read errors. They must fail the compaction: treating one as the end
+//     of a stream would lose the rest of that file.
 func (src *compactionSrc) advance() error {
 	a := src.srcHead
 	b := src.overlapHead
@@ -917,46 +924,23 @@ func (src *compactionSrc) advance() error {
 		return ErrCompactionDone
 	}
 
-	if b == nil || (a != nil && a.key < b.key) {
-		// Stream A wins
-		src.pending = a
-		e, err := readEntry(src.srcRdr, src.crcTable)
-		if err != nil {
-			src.srcHead = nil
-		} else {
-			src.srcHead = e
-		}
-	} else if a == nil || b.key < a.key {
-		// Stream B wins
+	useA := a != nil && (b == nil || a.key <= b.key)
+	useB := b != nil && (a == nil || b.key <= a.key)
+	src.pending = a
+	if !useA || (useB && b.seq > a.seq) {
 		src.pending = b
-		src.overlapHead = src.nextOverlapEntry()
-	} else {
-		// Key tie: keep higher seq, discard the other
-		if a.seq >= b.seq {
-			src.pending = a
-			// Advance Stream A
-			e, err := readEntry(src.srcRdr, src.crcTable)
-			if err != nil {
-				src.srcHead = nil
-			} else {
-				src.srcHead = e
-			}
-			// Discard Stream B's duplicate
-			src.overlapHead = src.nextOverlapEntry()
-		} else {
-			src.pending = b
-			// Advance Stream B
-			src.overlapHead = src.nextOverlapEntry()
-			// Discard Stream A's duplicate
-			e, err := readEntry(src.srcRdr, src.crcTable)
-			if err != nil {
-				src.srcHead = nil
-			} else {
-				src.srcHead = e
-			}
-		}
 	}
 
+	if useA {
+		if err := src.nextSrc(); err != nil {
+			return err
+		}
+	}
+	if useB {
+		if err := src.nextOverlap(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1018,6 +1002,10 @@ func (newSst *sst) compact(src *compactionSrc, isLastLevel bool) error {
 		}
 
 		if err := src.advance(); err == ErrCompactionDone {
+			if cw.numKeys == 0 {
+				cw.abort() // nothing left to write; newSst stays without an index
+				return ErrCompactionDone
+			}
 			if err2 := cw.finalize(); err2 != nil {
 				cw.abort()
 				return err2
@@ -1089,7 +1077,8 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 	for l <= r {
 		m := (r + l) / 2
 
-		if key <= (*index)[m].lastKey && key > (*index)[m].prevBlockKey {
+		// The first block has no predecessor, so it also covers the empty key.
+		if key <= (*index)[m].lastKey && (m == 0 || key > (*index)[m].prevBlockKey) {
 			return (*index)[m].offset, (*index)[m].length, nil
 		} else if key > (*index)[m].lastKey {
 			l = m + 1
@@ -1117,6 +1106,15 @@ func (index *index) getDatablock(key string) (offset uint64, length uint64, err 
 //   - ErrBadFile: Thrown if the magic number at the end of the file is incorrect.
 //   - Throws errors if seeking or reading data from the file fails.
 func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint64, err error) {
+	fi, err := sstFile.Stat()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	dataEnd := uint64(fi.Size()) - FOOTER_SIZE
+	if fi.Size() < FOOTER_SIZE {
+		return nil, nil, 0, ErrBadFile
+	}
+
 	_, err = sstFile.Seek(-FOOTER_SIZE, io.SeekEnd)
 	if err != nil {
 		return nil, nil, 0, err
@@ -1137,6 +1135,12 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 	// Instantiate index
 	indexOffset = binary.LittleEndian.Uint64(buf[0:8])
 	indexLength := binary.LittleEndian.Uint64(buf[8:16])
+	bloomOffset := binary.LittleEndian.Uint64(buf[16:24])
+	bloomLength := binary.LittleEndian.Uint64(buf[24:32])
+	if indexOffset > dataEnd || indexLength > dataEnd-indexOffset ||
+		bloomOffset > dataEnd || bloomLength > dataEnd-bloomOffset {
+		return nil, nil, 0, ErrBadFile
+	}
 
 	slice := make(index, 0)
 	idx = &slice
@@ -1152,6 +1156,9 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 			return nil, nil, 0, err
 		}
 
+		if int64(keyLength) > remaining(r) {
+			return nil, nil, 0, ErrBadFile
+		}
 		keyBuf := make([]byte, keyLength)
 		_, err = io.ReadFull(r, keyBuf)
 		if err != nil {
@@ -1177,9 +1184,6 @@ func readFooter(sstFile *os.File) (idx *index, bf *bloomFilter, indexOffset uint
 	}
 
 	// Instantiate bloom filter
-	bloomOffset := binary.LittleEndian.Uint64(buf[16:24])
-	bloomLength := binary.LittleEndian.Uint64(buf[24:32])
-
 	bfBuf := make([]byte, bloomLength)
 	_, err = sstFile.ReadAt(bfBuf, int64(bloomOffset))
 	if err != nil {
@@ -1232,7 +1236,7 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 		return nil, fmt.Errorf("replaySst %q: %w", fpath, err)
 	}
 	if len(*idx) == 0 {
-		return nil, fmt.Errorf("replaySst %q: index is empty", fpath)
+		return nil, fmt.Errorf("replaySst %q: %w: index is empty", fpath, ErrBadFile)
 	}
 
 	// --- Derive startKey and endKey from index ---
@@ -1300,6 +1304,19 @@ func replaySst(fpath string, crcTable *crc32.Table) (*sst, error) {
 func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *crc32.Table) (ssts *sstables, maxSeq uint64, maxFilenum uint64, err error) {
 	ssts = newSstables(dir, l0Capacity, growthFactor, crcTable)
 
+	// The manifest, if there is one, decides which files count.
+	m, err := readManifest(dir)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+	}
+	listed := map[manifestFile]bool{}
+	if m != nil {
+		maxSeq = m.FlushedSeq
+		for _, f := range m.Files {
+			listed[f] = true
+		}
+	}
+
 	// Determine max level by scanning data/sstables/
 	entries, err := os.ReadDir(filepath.Join(dir, "sstables"))
 	maxLvl := -1
@@ -1338,12 +1355,33 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 		lvlObj := ssts.levels[lvl]
 
 		for _, de := range lvlEntries {
+			fpath := filepath.Join(lvlDir, de.Name())
+			if !de.IsDir() && filepath.Ext(de.Name()) == tmpSuffix {
+				_ = os.Remove(fpath) // an interrupted flush or compaction
+				continue
+			}
 			if de.IsDir() || filepath.Ext(de.Name()) != ".sst" {
 				continue
 			}
+			if m != nil {
+				filenum, err := strconv.ParseUint(strings.TrimSuffix(de.Name(), ".sst"), 10, 64)
+				f := manifestFile{Level: lvl, Filenum: filenum}
+				if err != nil || !listed[f] {
+					// Written by a flush or compaction that never took effect, or
+					// replaced by one that did.
+					_ = os.Remove(fpath)
+					continue
+				}
+				delete(listed, f)
+			}
 
-			fpath := filepath.Join(lvlDir, de.Name())
 			s, err := replaySst(fpath, crcTable)
+			if isCorrupt(err) {
+				log.Printf("rebuildSstables: %v", err)
+				if s, err = salvageSst(fpath, crcTable); s == nil && err == nil {
+					continue // nothing in it was readable
+				}
+			}
 			if err != nil {
 				return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
 			}
@@ -1359,7 +1397,24 @@ func rebuildSstables(dir string, l0Capacity uint64, growthFactor int, crcTable *
 			}
 		}
 
-		lvlObj.sortByStartKey()
+		if lvl == 0 {
+			lvlObj.sortByAge()
+		} else {
+			lvlObj.sortByStartKey()
+		}
+	}
+
+	// A listed file that is gone counts as corrupt. Leave a marker for it, so the
+	// loss is still known after the next manifest no longer lists the file.
+	for f := range listed {
+		fpath := filepath.Join(sstLevelDir(dir, f.Level), fmt.Sprintf("%d.sst", f.Filenum))
+		log.Printf("rebuildSstables: %s is missing", fpath)
+		if err := os.MkdirAll(filepath.Dir(fpath), 0755); err != nil {
+			return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+		}
+		if err := writeFileSync(fpath+corruptSuffix, nil); err != nil {
+			return nil, 0, 0, fmt.Errorf("rebuildSstables: %w", err)
+		}
 	}
 
 	return ssts, maxSeq, maxFilenum, nil
@@ -1372,6 +1427,12 @@ type entry struct {
 	tombstone bool
 	key       string
 	value     []byte
+}
+
+// remaining returns the number of unread bytes in r.
+func remaining(r *io.SectionReader) int64 {
+	pos, _ := r.Seek(0, io.SeekCurrent)
+	return r.Size() - pos
 }
 
 // readEntry parses a single key-value entry from a section of a file.
@@ -1427,6 +1488,10 @@ func readEntry(r *io.SectionReader, crcTable *crc32.Table) (*entry, error) {
 		return nil, err
 	}
 
+	if int64(keyLength) > remaining(r) {
+		return nil, io.ErrUnexpectedEOF // corrupt length; do not allocate for it
+	}
+
 	err = binary.Write(buf, binary.LittleEndian, keyLength)
 	if err != nil {
 		return nil, err
@@ -1447,6 +1512,10 @@ func readEntry(r *io.SectionReader, crcTable *crc32.Table) (*entry, error) {
 	err = binary.Read(r, binary.LittleEndian, &valLength)
 	if err != nil {
 		return nil, err
+	}
+
+	if int64(valLength) > remaining(r) {
+		return nil, io.ErrUnexpectedEOF // corrupt length; do not allocate for it
 	}
 
 	err = binary.Write(buf, binary.LittleEndian, valLength)

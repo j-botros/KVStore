@@ -12,13 +12,13 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 1.3 Topology resolves every shard a node belongs to, the cluster config is validated, and `main` opens one engine per shard under `data_dir` (B-6)
 
 ## 2. Storage engine durability — `feature/2-engine-durability`
-- [ ] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)
-- [ ] 2.2 WAL replay keeps the first write and cuts off a torn tail (B-I18)
-- [ ] 2.3 Flushes are serialized and resume after a restart (B-10a, B-14)
-- [ ] 2.4 Compaction keeps newest data, drops no entries and emits no empty files (B-2, B-10b, B-10c, B-I17)
-- [ ] 2.5 Manifest plus temp files make flush and compaction crash-safe
-- [ ] 2.6 Corrupt SSTables are quarantined instead of blocking startup
-- [ ] 2.7 Deleting a missing key is reported, and the key count is exact (B-7, B-15, B-I15, B-I16)
+- [x] 2.1 Tombstones hide older values; the empty key survives a flush (B-16, B-17)
+- [x] 2.2 WAL replay keeps the first write and cuts off a torn tail (B-I18)
+- [x] 2.3 Flushes are serialized and resume after a restart (B-10a, B-14)
+- [x] 2.4 Compaction keeps newest data, drops no entries and emits no empty files (B-2, B-10b, B-10c, B-I17)
+- [x] 2.5 Manifest plus temp files make flush and compaction crash-safe
+- [x] 2.6 Corrupt SSTables are quarantined instead of blocking startup
+- [x] 2.7 Deleting a missing key is reported, and the key count is exact (B-7, B-15, B-I15, B-I16)
 
 ## 3. Durable sequence numbers — `feature/3-sequence-numbers`
 - [ ] 3.1 Engine applies batches at given sequence numbers
@@ -56,3 +56,6 @@ Bug numbers (B-n) match the tags in the test suites.
 - Automatic leader election (listed as future work in the design)
 - Authentication and TLS between nodes
 - Idempotency keys for client writes
+- Bloom filters have no effect: `numHashes` is never set, so every lookup reads the
+  SSTable. Results are correct but slower. A fix has to treat the empty filters in
+  existing files as "may contain anything".

@@ -548,15 +548,18 @@ func TestStorageEngine_Put_TriggersAutoFlush(t *testing.T) {
 // The tombstone ends up in the SST and ErrKeyNotFound is still returned for
 // the deleted key.
 func TestStorageEngine_Delete_TriggersAutoFlush(t *testing.T) {
-	// memCapacity = 1 byte: the first Delete will always exceed it.
+	// memCapacity = 1 byte: every write exceeds it.
 	e := newTestEngineWithMemCapacity(t, 1)
 
-	// Delete a never-inserted key: a tombstone node is created, sizeBytes grows.
+	if err := e.Put("ghost", []byte("boo")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
 	if err := e.Delete("ghost"); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if !waitForL0Count(e, 1) {
+	// One SST for the Put and one for the Delete.
+	if !waitForL0Count(e, 2) {
 		t.Fatal("timed out: auto-flush did not produce an SST in L0 within 2s")
 	}
 
@@ -884,7 +887,7 @@ func TestRebuildEngine_NonLogFilesIgnored(t *testing.T) {
 }
 
 // TestRebuildEngine_CorruptSst verifies that a corrupt SST (zeroed magic bytes)
-// causes rebuildEngine to return a non-nil error.
+// does not stop the engine from opening, and marks it as damaged.
 func TestRebuildEngine_CorruptSst(t *testing.T) {
 	live := newTestEngine(t)
 	live.Put("k", []byte("v"))
@@ -913,9 +916,15 @@ func TestRebuildEngine_CorruptSst(t *testing.T) {
 	f.WriteAt([]byte{0, 0, 0, 0, 0, 0, 0, 0}, fi.Size()-8)
 	f.Close()
 
-	_, err = rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
-	if err == nil {
-		t.Fatal("expected error for corrupt SST, got nil")
+	e, err := rebuildEngine("data", rebuildMemCap, rebuildSstCap, rebuildL0Cap, rebuildGrowthFact)
+	if err != nil {
+		t.Fatalf("rebuildEngine: %v", err)
+	}
+	if !e.Damaged() {
+		t.Error("Damaged() = false after a corrupt SST")
+	}
+	if v, err := e.Get("k"); err != nil || string(v) != "v" {
+		t.Errorf("Get(k) = (%q, %v), want the salvaged v", v, err)
 	}
 }
 
@@ -1013,8 +1022,8 @@ func TestOpenStorageEngine_NoDataDir_FreshEngine(t *testing.T) {
 	if e.active == nil {
 		t.Fatal("active memlog is nil")
 	}
-	if e.nextSeq != 0 {
-		t.Errorf("nextSeq = %d, want 0 on fresh engine", e.nextSeq)
+	if e.nextSeq != 1 {
+		t.Errorf("nextSeq = %d, want 1 on fresh engine", e.nextSeq)
 	}
 	if _, err := e.Get("any"); err != ErrKeyNotFound {
 		t.Errorf("Get(\"any\") = %v, want ErrKeyNotFound", err)

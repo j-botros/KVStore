@@ -1155,7 +1155,7 @@ func TestCompactionWriter_Abort_CleansFile(t *testing.T) {
 
 	// Write some data so a file definitely exists
 	cw.writeEntry(&entry{key: "x", value: []byte("y"), seq: 1})
-	filename := cw.filename
+	filename := cw.filename + tmpSuffix // renamed to its final name by finalize
 
 	// Verify file exists before abort
 	if _, err := os.Stat(filename); os.IsNotExist(err) {
@@ -1550,7 +1550,7 @@ func TestRebuildSstables_NonSstFilesIgnored(t *testing.T) {
 }
 
 // TestRebuildSstables_CorruptSst verifies that a corrupt SST file (bad magic)
-// causes rebuildSstables to return a non-nil error wrapping ErrBadFile.
+// does not stop the rebuild, and that its readable entries are recovered.
 func TestRebuildSstables_CorruptSst(t *testing.T) {
 	setupTestDir(t)
 	crcTab := crc32.MakeTable(crc32.Castagnoli)
@@ -1571,12 +1571,15 @@ func TestRebuildSstables_CorruptSst(t *testing.T) {
 	}
 	f.Close()
 
-	_, _, _, err = rebuildSstables("data", 4096, 10, crcTab)
-	if err == nil {
-		t.Fatal("expected error for corrupt SST, got nil")
+	ssts, _, _, err := rebuildSstables("data", 4096, 10, crcTab)
+	if err != nil {
+		t.Fatalf("rebuildSstables: %v", err)
 	}
-	if !strings.Contains(err.Error(), ErrBadFile.Error()) {
-		t.Errorf("unexpected error: %v", err)
+	if v, err := ssts.get("k"); err != nil || string(v) != "v" {
+		t.Errorf("get(k) = (%q, %v), want the salvaged v", v, err)
+	}
+	if _, err := os.Stat("data/sstables/level-0/1.sst" + corruptSuffix); err != nil {
+		t.Errorf("the corrupt file was not kept: %v", err)
 	}
 }
 
