@@ -217,11 +217,41 @@ func (s *Shard) GetSeqNum() uint64 {
 	return s.engine.LastSeq()
 }
 
-// Scan iterates every live key-value pair in this shard's storage engine.
-// The yield callback is called once per entry; returning a non-nil error
-// from yield aborts the scan and Scan returns that error.
-func (s *Shard) Scan(yield func(key string, value []byte) error) error {
-	return s.engine.Scan(yield)
+// A replay batch is sent once it reaches either limit. The size limit keeps
+// batches well below the largest message gRPC accepts.
+const (
+	maxBatchEntries = 500
+	maxBatchBytes   = 1 << 20
+)
+
+// Replay sends a full copy of this shard's data in batches, as it was when the
+// call started. Writes continue meanwhile and are not part of the copy. The final
+// batch may be empty. Only it carries the copy's sequence number.
+func (s *Shard) Replay(send func(seqNum uint64, entries []LogEntry, isLast bool) error) error {
+	view, err := s.engine.NewView()
+	if err != nil {
+		return err
+	}
+	defer view.Close()
+
+	var batch []LogEntry
+	size := 0
+	err = view.Live(func(en storageengine.Entry) error {
+		e := LogEntry{SeqNum: en.Seq, Operation: "PUT", Key: en.Key, Value: en.Value}
+		batch = append(batch, e)
+		size += entryBytes(e)
+		if len(batch) == maxBatchEntries || size >= maxBatchBytes {
+			if err := send(0, batch, false); err != nil {
+				return err
+			}
+			batch, size = nil, 0
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return send(view.LastSeq(), batch, true)
 }
 
 // ApplySnapshot receives one batch of a full copy of a peer's data. Batches are

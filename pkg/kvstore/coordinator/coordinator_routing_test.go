@@ -96,7 +96,7 @@ func (r *recordingClient) ForwardDelete(ctx context.Context, key string) error {
 }
 
 // coordClient is an in-process NodeClient backed by a real *Coordinator.
-// It mirrors what interface/grpc does over the wire, including Replay chunking.
+// It mirrors what interface/grpc does over the wire.
 type coordClient struct{ c *Coordinator }
 
 func (cc coordClient) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
@@ -119,22 +119,7 @@ func (cc coordClient) GetSeqNum(ctx context.Context) (uint64, error) {
 	return cc.c.shards[0].GetSeqNum(), nil
 }
 func (cc coordClient) ReplaySnapshot(ctx context.Context, _ uint64, onChunk func(uint64, []LogEntry, bool) error) error {
-	var batch []LogEntry
-	seq := cc.c.shards[0].GetSeqNum() // before the scan, like the server
-	err := cc.c.shards[0].Scan(func(k string, v []byte) error {
-		batch = append(batch, LogEntry{Key: k, Value: slices.Clone(v)})
-		if len(batch) >= 500 {
-			if err := onChunk(0, batch, false); err != nil {
-				return err
-			}
-			batch = nil
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return onChunk(seq, batch, true)
+	return cc.c.shards[0].Replay(onChunk)
 }
 
 func mustGet(t *testing.T, c *Coordinator, key string) string {
@@ -515,9 +500,7 @@ func TestReplication_SameKeyOverwrites_AppliedInOrder(t *testing.T) {
 func TestReplication_ConcurrentOverwrites_ReplicasConverge_Stress(t *testing.T) {
 	const writers, perWriter = 8, 25
 	const n = writers * perWriter
-	// Leader and follower share one temp dir; see TestLeaderRecovery_FromRealFollower.
-	chdirTemp(t)
-	follower := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", false, nil)
+	follower := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil), nil, "", "", false, nil)
 
 	var applied atomic.Int64
 	allDone := make(chan struct{})
@@ -528,7 +511,7 @@ func TestReplication_ConcurrentOverwrites_ReplicasConverge_Stress(t *testing.T) 
 		}
 		return err
 	}}
-	leader := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
+	leader := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
 
 	var wg sync.WaitGroup
 	for w := 0; w < writers; w++ {
@@ -729,11 +712,7 @@ func TestRecoverIfNeeded_FollowerBehind_DropsKeysDeletedOnDonor(t *testing.T) {
 // Two real coordinators: a leader replicates to a follower; the leader's disk is
 // wiped; the restarted (empty) leader must recover from that follower.
 func TestLeaderRecovery_FromRealFollower(t *testing.T) {
-	// Leader L1 and follower F share one temp dir. Both engines append to
-	// data/wal/0.log there, but neither is ever reopened from disk, so the
-	// shared file is harmless; all reads come from the memtables.
-	chdirTemp(t)
-	fEngine := openEngineHere(t)
+	fEngine := openEngineIn(t, t.TempDir())
 	follower := newSingleShard(fEngine, NewShardRouter(nil), nil, "", "", false, nil)
 
 	var replicated atomic.Int64
@@ -746,7 +725,7 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 		}
 		return err
 	}}
-	l1 := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
+	l1 := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil), nil, "", "", true, []NodeClient{tap})
 	for _, k := range keys {
 		if err := l1.Put(context.Background(), k, []byte("v-"+k)); err != nil {
 			t.Fatal(err)
@@ -759,8 +738,7 @@ func TestLeaderRecovery_FromRealFollower(t *testing.T) {
 	}
 
 	// Leader disk wiped: restart in a fresh, empty directory.
-	chdirTemp(t)
-	l2 := newSingleShard(openEngineHere(t), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
+	l2 := newSingleShard(openEngineIn(t, t.TempDir()), NewShardRouter(nil), nil, "", "", true, []NodeClient{coordClient{follower}})
 	if err := l2.RecoverIfNeeded(context.Background()); err != nil {
 		t.Fatalf("RecoverIfNeeded: %v", err)
 	}
@@ -905,7 +883,7 @@ func TestCoordinator_MultiShard_RolesAndStateAreSeparate(t *testing.T) {
 	}
 	for s, want := range map[*Shard]string{led: "A", followed: "Z"} {
 		var keys []string
-		if err := s.Scan(func(k string, _ []byte) error { keys = append(keys, k); return nil }); err != nil {
+		if err := s.engine.Scan(func(k string, _ []byte) error { keys = append(keys, k); return nil }); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(keys, []string{want}) {

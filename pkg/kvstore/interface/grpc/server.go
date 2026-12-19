@@ -66,51 +66,25 @@ func (s *GRPCServer) ForwardDelete(ctx context.Context, req *ForwardDeleteReques
 
 // Fault Tolerance
 
-// Replay streams the full dataset of one shard to a recovering peer.
-//
-// It calls Shard.Scan, which holds a read lock on the storage engine for the
-// entire duration. Entries are batched into chunks of up to 500 entries each to
-// bound per-chunk memory usage. The final chunk carries SenderSeqNum and
-// IsLast=true so the receiver knows it received a complete snapshot and can
-// update its replication sequence number.
-//
-// If the stream breaks mid-scan, yield returns the send error, which propagates
-// back through Scan and out of Replay immediately (no further disk I/O occurs).
+// Replay streams the full dataset of one shard to a recovering peer. The final
+// chunk carries SenderSeqNum and IsLast=true, so the receiver knows the copy is
+// complete. A broken stream stops the replay.
 func (s *GRPCServer) Replay(req *ReplayRequest, stream KVStore_ReplayServer) error {
 	shard, err := s.shard(stream.Context())
 	if err != nil {
 		return err
 	}
-
-	// Read the sequence number before the data. Writes made in between may then be
-	// in the snapshot without being counted, so the receiver gets them twice, which
-	// is harmless. The other way round it would miss them.
-	seq := shard.GetSeqNum()
-
-	const batchSize = 500
-	batch := make([]*LogEntry, 0, batchSize)
-
-	err = shard.Scan(func(key string, value []byte) error {
-		batch = append(batch, &LogEntry{Key: key, Value: value})
-		if len(batch) >= batchSize {
-			if err := stream.Send(&ReplayChunk{Entries: batch}); err != nil {
-				return err
-			}
-			batch = batch[:0]
+	err = shard.Replay(func(seqNum uint64, entries []coordinator.LogEntry, isLast bool) error {
+		chunk := &ReplayChunk{SenderSeqNum: seqNum, IsLast: isLast}
+		for _, e := range entries {
+			chunk.Entries = append(chunk.Entries, &LogEntry{SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value})
 		}
-		return nil
+		return stream.Send(chunk)
 	})
 	if err != nil {
-		return status.Errorf(codes.Internal, "Replay: scan failed: %v", err)
+		return status.Errorf(codes.Internal, "Replay failed: %v", err)
 	}
-
-	// Send the final (possibly partial) batch with the donor's sequence number
-	// and the IsLast marker so the receiver knows the snapshot is complete.
-	return stream.Send(&ReplayChunk{
-		Entries:      batch,
-		SenderSeqNum: seq,
-		IsLast:       true,
-	})
+	return nil
 }
 
 func (s *GRPCServer) ReplicateEntry(ctx context.Context, req *ReplicateEntryRequest) (*ReplicateEntryResponse, error) {

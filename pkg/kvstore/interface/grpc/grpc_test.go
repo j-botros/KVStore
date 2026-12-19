@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -444,18 +445,17 @@ func TestGRPC_ReplaySnapshot_Adapter(t *testing.T) {
 
 // End-to-end: an empty follower recovers 600 keys (two chunks) from a real leader over gRPC.
 func TestGRPC_FollowerRecoversFromLeaderOverGRPC(t *testing.T) {
-	// Both engines live in one temp dir and share data/wal/0.log. Neither is
-	// reopened from disk and nothing is flushed, so all reads come from the
-	// memtables and the shared file is harmless.
 	leaderAdapter, _, leader, _ := newNode(t, nodeOpts{isLeader: true})
 	seed(t, leader, 600)
 	if err := leader.Delete(context.Background(), "key-00007"); err != nil {
 		t.Fatal(err)
 	}
 
-	follower := newSingleShard(openEngine(t), coordinator.NewShardRouter(nil), leaderAdapter, "", "", false, nil)
-	// The shared WAL makes the follower's disk look non-empty; that is fine
-	// because it is behind (seq 0 < 601) and recovers anyway.
+	engine, err := storageengine.OpenStorageEngine(t.TempDir(), 64<<20, 64<<20, 4096, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	follower := newSingleShard(engine, coordinator.NewShardRouter(nil), leaderAdapter, "", "", false, nil)
 	if err := follower.RecoverIfNeeded(ctxT(t)); err != nil {
 		t.Fatalf("RecoverIfNeeded: %v", err)
 	}
@@ -522,5 +522,26 @@ func TestGRPC_ReplicateEntry_ChecksSender(t *testing.T) {
 		if err := from.ReplicateEntry(ctxT(t), entry); (err == nil) != (sender == "n1") {
 			t.Errorf("entry from %q: err = %v", sender, err)
 		}
+	}
+}
+
+// A copy of many large values must be split so every message stays under gRPC's
+// 4 MiB limit.
+func TestGRPC_Replay_LargeValues(t *testing.T) {
+	a, _, c, _ := newNode(t, nodeOpts{isLeader: true})
+	const n = 12
+	value := bytes.Repeat([]byte("v"), 700<<10) // 8 MiB in total
+	for i := 0; i < n; i++ {
+		if err := c.Put(context.Background(), fmt.Sprintf("k%02d", i), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := 0
+	err := a.ReplaySnapshot(ctxT(t), 0, func(_ uint64, entries []coordinator.LogEntry, _ bool) error {
+		got += len(entries)
+		return nil
+	})
+	if err != nil || got != n {
+		t.Errorf("received %d entries (err %v), want %d", got, err, n)
 	}
 }
