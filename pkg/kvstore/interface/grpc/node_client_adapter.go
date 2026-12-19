@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 )
 
@@ -40,17 +43,34 @@ func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
 // maxMessageBytes fits the largest entry on top of an almost full replay batch.
 const maxMessageBytes = coordinator.MaxEntryBytes + 4<<20
 
+const (
+	pingInterval = 10 * time.Second // the shortest gRPC allows
+	pingTimeout  = 3 * time.Second
+)
+
 // DialOptions returns the options for connections between nodes.
 func DialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMessageBytes)),
+		// Reconnect soon after a peer restarts. gRPC would wait up to 2 minutes.
+		grpc.WithConnectParams(grpc.ConnectParams{
+			Backoff:           backoff.Config{BaseDelay: 100 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 2 * time.Second},
+			MinConnectTimeout: 2 * time.Second,
+		}),
+		// Notice a peer that froze or vanished without closing the connection.
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: pingInterval, Timeout: pingTimeout, PermitWithoutStream: true}),
 	}
 }
 
 // ServerOptions returns the matching options for a node's gRPC server.
 func ServerOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{grpc.MaxRecvMsgSize(maxMessageBytes)}
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(maxMessageBytes),
+		// Allow the pings above. By default a server drops clients that ping more than
+		// every 5 minutes.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: pingInterval / 2, PermitWithoutStream: true}),
+	}
 }
 
 // ForShard returns an adapter for one shard that shares this one's connection.
