@@ -1,8 +1,8 @@
 # A three-node KVStore cluster. Set the image below, then:
 #   kubectl apply -f deploy/kubernetes/kvstore.yaml
 #
-# The nodes, shards and leaders are fixed in the ConfigMap. Changing the number of
-# replicas alone does not add nodes to the cluster.
+# The nodes and shards are fixed in the ConfigMap. Changing the number of replicas alone
+# does not add nodes to the cluster. Each shard works as long as two of its three nodes do.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -35,6 +35,8 @@ data:
         - id: kvstore-2
           grpc_addr: kvstore-2.kvstore-headless:9090
 
+      # The nodes of a shard elect its leader. "leader" names the one that should lead when it
+      # can. A shard needs a majority of its nodes to take writes, so use three or five.
       shards:
         - id: shard-1
           start_key: ""  # no lower bound — owns everything before "I"
@@ -103,7 +105,7 @@ metadata:
 spec:
   serviceName: kvstore-headless
   replicas: 3
-  # Start all nodes together: one without its data waits for the others.
+  # Start all nodes together: a new cluster needs all of them to elect its first leaders.
   podManagementPolicy: Parallel
   selector:
     matchLabels: {app: kvstore}
@@ -115,7 +117,8 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: /metrics
     spec:
-      # Two servers may each take 10 s to finish running requests.
+      # Handing over shards takes up to 2 s, and each of the two servers up to 10 s to finish
+      # running requests.
       terminationGracePeriodSeconds: 40
       securityContext:
         runAsNonRoot: true
@@ -144,7 +147,7 @@ spec:
           ports:
             - {name: http, containerPort: 8080}
             - {name: grpc, containerPort: 9090}
-          startupProbe: # clients are let in after recovery, or 12 s at most
+          startupProbe: # clients are let in once all shards are ready, or after 12 s
             httpGet: {path: /healthz, port: http}
             periodSeconds: 2
             failureThreshold: 60

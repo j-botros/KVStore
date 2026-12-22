@@ -823,7 +823,7 @@ func (c *cluster) settle(prefix string) {
 				return fmt.Errorf("PUT %q via leader %s: %v err=%v", k, leader.id, r, err)
 			}
 			// Short inner window: a write sent while the channel was in backoff
-			// is dropped (fire-and-forget), so retry with a fresh key instead.
+			// can take a while to arrive, so retry with a fresh key instead.
 			return eventually(c.t, 2*time.Second, func() error {
 				for _, n := range live {
 					if err := n.hasValue(k, "probe"); err != nil {

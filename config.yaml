@@ -23,6 +23,8 @@ cluster:
     - id: kvstore-2
       grpc_addr: kvstore-2.kvstore-headless:9090
 
+  # The nodes of a shard elect its leader. "leader" names the one that should lead when it
+  # can. A shard needs a majority of its nodes to take writes, so use three or five.
   shards:
     - id: shard-1
       start_key: ""  # no lower bound — owns everything before "I"

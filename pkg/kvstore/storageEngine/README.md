@@ -24,7 +24,7 @@ Flushes run one at a time, oldest memtable first. A failed flush keeps its memta
 
 ### Crash safety and corruption
 - `manifest.json` lists the SSTables that hold the engine's data. New SSTables are written to `.tmp` files, renamed, and take effect only when the manifest is atomically replaced. On startup, files the manifest does not list are deleted.
-- A WAL is cut at its first unreadable record, and the discarded bytes are kept in `<n>.log.corrupt`.
+- A WAL is cut at its first unreadable record. At the end of the newest WAL that is an unfinished write, and the discarded bytes are kept in `<n>.log.torn`. In an older one it is damage, and they are kept in `<n>.log.corrupt`.
 - A corrupt SSTable is renamed to `<n>.sst.corrupt` and its readable entries are written to a new file. `Damaged()` reports that entries may be missing, so a replica knows to copy the data again from a peer.
 
 ### Compaction
@@ -49,7 +49,7 @@ The orchestrator of the entire system. It ties the WAL, Memtable, and SSTables t
 Reads and atomically replaces `manifest.json`.
 
 ### `apply.go`, `snapshot.go`, `view.go`
-Used by replication. `Apply` writes entries at given sequence numbers, `NewSnapshot` replaces all data in one step, and `NewView` reads the data as it was at one moment without blocking writes.
+Used by the Raft groups. `Apply` writes entries at given sequence numbers, `ApplyUnsynced` does so without waiting for the disk, for callers that can apply the latest entries again after a crash, `NewSnapshot` replaces all data in one step, and `NewView` reads the data as it was at one moment without blocking writes.
 
 ### `corruption.go`
 Recovers the readable entries of corrupt SSTables and reports damage.

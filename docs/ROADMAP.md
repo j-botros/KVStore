@@ -70,7 +70,7 @@ of the shard's nodes has it.
 - [x] 11.2 Each shard runs a Raft group, which replaces the replication queue and recovery
 - [x] 11.3 Leadership moves before a shutdown and returns to the preferred node
 - [x] 11.4 Leader metrics, and integration tests that crash leaders
-- [ ] 11.5 READMEs, config and manifests describe Raft
+- [x] 11.5 READMEs, config and manifests describe Raft
 
 ## Not planned here
 - Adding or removing nodes of a running cluster

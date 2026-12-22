@@ -28,12 +28,13 @@ Every node belongs to every shard.
 |---|---|
 | `i0_i1_boot_harness_test.go` | I0 boot check, generated config completeness, node lifecycle |
 | `i2_single_node_test.go` | CRUD, delete of a missing key, `GET /`, persistence across SIGTERM/SIGKILL, first-write durability, flush and compaction across restarts |
-| `i3_routing_test.go` | every boundary key through every node on T-multi; writes land on the configured leader |
+| `i3_routing_test.go` | every boundary key through every node on T-multi; the configured leader has every write |
 | `i4_replication_test.go` | propagation, follower proxying, a follower down, rapid overwrites, forwarded delete of a missing key |
-| `i5_recovery_test.go` | wiped follower (1201 keys, three `Replay` chunks), follower behind across deletes, seq nums, wiped leader, most up-to-date donor |
-| `i6_failures_test.go` | shard leader down, leader down, frozen leader vs. timeouts, bad config exits non-zero (not gated on boot) |
+| `i5_recovery_test.go` | wiped follower (1201 keys), follower behind across deletes, seq nums, wiped leader, most up-to-date donor |
+| `i6_failures_test.go` | failover with a leader down or frozen, no majority, bad config exits non-zero (not gated on boot) |
 | `i7_concurrency_test.go` | concurrent clients, `/metrics`, `kv_keys_total`, opt-in soak |
-| `i8_deployment_test.go` | identity from environment variables, graceful shutdown under load |
+| `i8_deployment_test.go` | identity from environment variables, graceful shutdown under load, planned stop of a leader |
+| `i9_failover_test.go` | leaders crashing under load, a replaced disk followed by another failure |
 
 ## Running
 
@@ -49,7 +50,7 @@ go test -tags integration ./test/integration -run TestI4_FollowerDown -v -count=
 # Repeat timing-sensitive tests
 go test -tags integration ./test/integration -run 'TestI4|TestI5|TestI6' -count=3
 
-# Soak (opt-in; skipped unless -run matches "Soak"). Default 2m; followers are killed and restarted throughout.
+# Soak (opt-in; skipped unless -run matches "Soak"). Default 2m; nodes are killed, wiped and restarted throughout.
 go test -tags integration ./test/integration -run Soak -v -count=1
 KVSTORE_SOAK_DURATION=10m go test -tags integration ./test/integration -run Soak -v -count=1 -timeout 20m
 
