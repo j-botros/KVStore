@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync/atomic"
@@ -11,17 +12,17 @@ import (
 type ShardNodeConfig struct {
 	MinKey    string
 	MaxKey    string
-	Leader    NodeClient   // always routes writes here
-	Followers []NodeClient // included in read round-robin pool alongside leader
+	Leader    NodeClient   // the preferred leader; writes are tried here first
+	Followers []NodeClient // the shard's other nodes
 }
 
 // shardInfo is the internal runtime state for one remote shard.
 type shardInfo struct {
 	minKey   string
 	maxKey   string
-	leader   NodeClient
 	allNodes []NodeClient // leader first, then followers
 	readIdx  atomic.Uint64
+	leader   atomic.Int64 // index of the node that took the last write
 }
 
 func (s *shardInfo) ownsKey(key string) bool {
@@ -32,7 +33,8 @@ func (s *shardInfo) ownsKey(key string) bool {
 //
 //   - Reads  (RouteRead)  round-robin across all nodes of the owning shard
 //     for pseudo-fair load distribution.
-//   - Writes (RouteWrite) always return the shard's leader.
+//   - Writes go to the node that took the last one, which is probably the leader.
+//     If it is not, the shard's other nodes are tried.
 type ShardRouter struct {
 	shards []*shardInfo
 }
@@ -51,7 +53,6 @@ func NewShardRouter(configs []ShardNodeConfig) *ShardRouter {
 		shards = append(shards, &shardInfo{
 			minKey:   c.MinKey,
 			maxKey:   c.MaxKey,
-			leader:   c.Leader,
 			allNodes: allNodes,
 		})
 	}
@@ -73,17 +74,23 @@ func (r *ShardRouter) RouteRead(key string) ([]NodeClient, error) {
 	return slices.Concat(s.allNodes[first:], s.allNodes[:first]), nil
 }
 
-// RouteWrite returns the leader of the owning shard.
-// All writes must go to the leader to preserve consistency.
-func (r *ShardRouter) RouteWrite(key string) (NodeClient, error) {
-	s := r.findShard(key)
+// write has the leader of the owning shard carry out a write. It returns ErrNotLeader
+// or ErrUnreachable if none of the nodes did.
+func (r *ShardRouter) write(ctx context.Context, w write) error {
+	s := r.findShard(w.key)
 	if s == nil {
-		return nil, fmt.Errorf("no remote shard found for key %q", key)
+		return fmt.Errorf("no remote shard found for key %q", w.key)
 	}
-	if s.leader == nil {
-		return nil, fmt.Errorf("shard for key %q has no leader configured", key)
+	err := fmt.Errorf("shard for key %q has no nodes: %w", w.key, ErrUnavailable)
+	first := s.leader.Load()
+	for i := range s.allNodes {
+		n := (int(first) + i) % len(s.allNodes)
+		if err = w.forward(ctx, s.allNodes[n]); !notDone(err) {
+			s.leader.Store(int64(n))
+			break
+		}
 	}
-	return s.leader, nil
+	return err
 }
 
 func (r *ShardRouter) findShard(key string) *shardInfo {

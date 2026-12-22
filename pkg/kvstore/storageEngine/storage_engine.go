@@ -42,7 +42,6 @@ type StorageEngine struct {
 
 	manifestMu sync.Mutex    // serializes manifest updates
 	flushedSeq atomic.Uint64 // highest seq written to an SSTable
-	prunedSeq  atomic.Uint64 // highest seq of a tombstone that compaction dropped
 	term       atomic.Value  // string; see Term
 
 	compactionRuns atomic.Uint64
@@ -273,10 +272,7 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 	}
 	e.flushedSeq.Store(maxSstSeq)
 	if m != nil {
-		e.prunedSeq.Store(m.PrunedSeq)
 		e.term.Store(m.Term)
-	} else {
-		e.prunedSeq.Store(maxSstSeq) // unknown, so assume the worst
 	}
 
 	// The counts are not stored, so take them from the data.
@@ -709,9 +705,6 @@ func (e *StorageEngine) mergeDown(srcSst *sst) error {
 			return err
 		}
 	}
-
-	// Raise prunedSeq before the swap, so nobody sees the new files without it.
-	e.raisePrunedSeq(src.prunedSeq)
 
 	// Step 3: Atomically swap old SSTs out and new SSTs in under a brief exclusive lock
 	e.sstables.mu.Lock()

@@ -371,6 +371,22 @@ func (n *node) waitReady(timeout time.Duration) error {
 	}
 }
 
+// waitMember waits until the node is a full member of all its shards again. Only then
+// may another node fail.
+func (n *node) waitMember(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		r, err := n.do(http.MethodGet, "/readyz", nil)
+		if err == nil && r.status == http.StatusOK {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s is not a full member after %v: %v err=%v", n.id, timeout, r, err)
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
 // waitExit waits up to timeout for the current process to exit.
 func (n *node) waitExit(timeout time.Duration) bool {
 	n.mu.Lock()
@@ -705,6 +721,25 @@ func (c *cluster) startAll() {
 	}
 }
 
+// currentLeader asks the running nodes which of them leads a shard, and waits until one
+// does.
+func (c *cluster) currentLeader(shard string) *node {
+	c.t.Helper()
+	var leader *node
+	if err := eventually(c.t, settleTimeout, func() error {
+		for _, n := range c.live() {
+			if v, err := n.metric(`kv_shard_leader{shard="` + shard + `"}`); err == nil && v == 1 {
+				leader = n
+				return nil
+			}
+		}
+		return fmt.Errorf("no node leads %s", shard)
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	return leader
+}
+
 // startNode starts (or restarts after a stop) one node and waits for readiness.
 func (c *cluster) startNode(n *node) {
 	c.t.Helper()
@@ -788,7 +823,7 @@ func (c *cluster) settle(prefix string) {
 				return fmt.Errorf("PUT %q via leader %s: %v err=%v", k, leader.id, r, err)
 			}
 			// Short inner window: a write sent while the channel was in backoff
-			// is dropped (fire-and-forget), so retry with a fresh key instead.
+			// can take a while to arrive, so retry with a fresh key instead.
 			return eventually(c.t, 2*time.Second, func() error {
 				for _, n := range live {
 					if err := n.hasValue(k, "probe"); err != nil {

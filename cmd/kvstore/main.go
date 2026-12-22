@@ -18,8 +18,13 @@ import (
 	"time"
 )
 
-// maxStartupWait is how long a node holds back its HTTP server for recovery.
-const maxStartupWait = 12 * time.Second
+const (
+	// maxStartupWait is how long a node holds back its HTTP server until its shards are
+	// ready.
+	maxStartupWait = 12 * time.Second
+	// maxHandOver is how long a node that stops tries to have others lead its shards.
+	maxHandOver = 2 * time.Second
+)
 
 func main() {
 	// Log one JSON object per line to standard output
@@ -73,20 +78,27 @@ func main() {
 
 	kvstore := kvstore.NewKVStore(storeCtrl, monCtrl, grpcSrv, config.Server.NodeId)
 
-	// Peers may need this node to recover, and this node may need them, so recovery
-	// starts once the gRPC server is up. Clients are let in when it is done, or
-	// after a while in any case: shards that are ready can then be used already.
+	// The nodes of a shard need each other's gRPC servers to elect a leader, so shards
+	// start once this node's is up. Clients are let in when all shards are ready, or
+	// after a while in any case: those that are ready can then be used already.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	recoverShards := func() {
+	joinShards := func() {
 		coord.Start()
 		ctx, cancel := context.WithTimeout(ctx, maxStartupWait)
 		defer cancel()
 		if err := coord.WaitReady(ctx); err != nil {
-			slog.Warn("serving clients before recovery is complete", "error", err)
+			slog.Warn("serving clients before all shards are ready", "error", err)
 		}
 	}
-	err = kvstore.Start(ctx, config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
+	handOver := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), maxHandOver)
+		defer cancel()
+		if err := coord.HandOver(ctx); err != nil {
+			slog.Warn("stopping while still leading a shard", "error", err)
+		}
+	}
+	err = kvstore.Start(ctx, config.Server.HttpPort, config.Server.GrpcPort, joinShards, handOver)
 	if err != nil {
 		fatal("Server failed", err)
 	}
@@ -117,7 +129,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 		if node.Id == self {
 			continue
 		}
-		peer, err := grpcInterface.NewNodeClientAdapter(self, node.GrpcAddr)
+		peer, err := grpcInterface.NewNodeClientAdapter(node.GrpcAddr)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to connect to node %s at %s: %w", node.Id, node.GrpcAddr, err)
 		}
@@ -137,26 +149,27 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 			return nil, fmt.Errorf("Failed to open storage engine for shard %s: %w", s.Id, err)
 		}
 
-		sc := coordinator.ShardConfig{
-			ID:       s.Id,
-			MinKey:   s.StartKey,
-			MaxKey:   s.EndKey,
-			IsLeader: s.isLeader,
-			LeaderID: s.Leader,
-			Engine:   engine,
-		}
-		role := "follower"
-		if s.isLeader {
-			role = "leader"
-			for _, id := range s.Followers {
-				sc.Followers = append(sc.Followers, peers[id].ForShard(s.Id))
-				sc.FollowerIDs = append(sc.FollowerIDs, id)
+		peerClients := map[string]coordinator.NodeClient{}
+		for _, id := range append([]string{s.Leader}, s.Followers...) {
+			if id != self {
+				peerClients[id] = peers[id].ForShard(s.Id)
 			}
-		} else {
-			sc.LeaderClient = peers[s.Leader].ForShard(s.Id)
 		}
-		shards = append(shards, coordinator.NewShard(sc))
-		slog.Info("opened shard", "shard", s.Id, "start_key", s.StartKey, "end_key", s.EndKey, "role", role)
+		shard, err := coordinator.NewShard(coordinator.ShardConfig{
+			ID:        s.Id,
+			MinKey:    s.StartKey,
+			MaxKey:    s.EndKey,
+			NodeID:    self,
+			Peers:     peerClients,
+			Preferred: s.Leader,
+			Engine:    engine,
+			RaftDir:   filepath.Join(cfg.Server.DataDir, s.Id, "raft"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("Failed to open the Raft log: %w", err)
+		}
+		shards = append(shards, shard)
+		slog.Info("opened shard", "shard", s.Id, "start_key", s.StartKey, "end_key", s.EndKey, "preferred_leader", s.Leader)
 	}
 
 	var remote []coordinator.ShardNodeConfig

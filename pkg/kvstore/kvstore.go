@@ -40,9 +40,9 @@ const shutdownTimeout = 10 * time.Second
 const drainTime = time.Second
 
 // Start runs the gRPC server, then beforeHTTP, then the HTTP server. When ctx ends
-// it stops accepting requests, finishes the running ones and returns nil. It
-// returns an error if a server fails.
-func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, beforeHTTP func()) error {
+// it calls beforeStop, stops accepting requests, finishes the running ones and returns
+// nil. It returns an error if a server fails.
+func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, beforeHTTP, beforeStop func()) error {
 	// 1. Start the gRPC server in a background goroutine
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", grpcPort))
 	if err != nil {
@@ -50,7 +50,7 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 	}
 
 	grpcServer := grpc.NewServer(grpcInterface.ServerOptions()...)
-	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
+	kvstore.grpcServer.Register(grpcServer)
 
 	failed := make(chan error, 2)
 	go func() {
@@ -116,6 +116,7 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 
 	// Client requests may still need the gRPC side, so that stops last.
 	slog.Info("shutting down")
+	beforeStop()
 	httpLis.Close()
 	time.Sleep(drainTime)
 	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)

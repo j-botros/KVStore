@@ -5,39 +5,43 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"time"
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
+	storageengine "kvstore/pkg/kvstore/storageEngine"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // NodeClientAdapter wraps the generated KVStoreClient and satisfies
 // coordinator.NodeClient, keeping the grpc package out of the coordinator layer.
 //
-// Replication and recovery RPCs act on one shard, so an adapter used for them
+// Raft messages and snapshots belong to one shard, so an adapter used for them
 // must be bound to a shard with ForShard. Forwarding RPCs need no shard: the
 // receiver finds it from the key.
 type NodeClientAdapter struct {
+	conn    *grpc.ClientConn
 	client  KVStoreClient
-	selfID  string // ID of this node, sent along with replicated entries
 	shardID string
 }
 
 var _ coordinator.NodeClient = (*NodeClientAdapter)(nil)
 
-// NewNodeClientAdapter connects node selfID to the node at addr and returns an
-// adapter ready for use.
-func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
+// NewNodeClientAdapter returns an adapter for the node at addr. It connects in the
+// background.
+func NewNodeClientAdapter(addr string) (*NodeClientAdapter, error) {
 	conn, err := grpc.NewClient(addr, DialOptions()...)
 	if err != nil {
 		return nil, err
 	}
-	return &NodeClientAdapter{client: NewKVStoreClient(conn), selfID: selfID}, nil
+	return &NodeClientAdapter{conn: conn, client: NewKVStoreClient(conn)}, nil
 }
 
 // maxMessageBytes fits the largest entry on top of an almost full replay batch.
@@ -46,6 +50,8 @@ const maxMessageBytes = coordinator.MaxEntryBytes + 4<<20
 const (
 	pingInterval = 10 * time.Second // the shortest gRPC allows
 	pingTimeout  = 3 * time.Second
+
+	connectTimeout = time.Second // for a write to wait for a connection
 )
 
 // DialOptions returns the options for connections between nodes.
@@ -75,11 +81,11 @@ func ServerOptions() []grpc.ServerOption {
 
 // ForShard returns an adapter for one shard that shares this one's connection.
 func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
-	return &NodeClientAdapter{client: a.client, selfID: a.selfID, shardID: shardID}
+	return &NodeClientAdapter{conn: a.conn, client: a.client, shardID: shardID}
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
-	resp, err := a.client.ForwardGet(forwarded(ctx), &ForwardGetRequest{Key: key})
+	resp, err := a.client.ForwardGet(ctx, &ForwardGetRequest{Key: key})
 	if err != nil {
 		return nil, false, fromStatus(err)
 	}
@@ -87,93 +93,90 @@ func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte,
 }
 
 func (a *NodeClientAdapter) ForwardPut(ctx context.Context, key string, value []byte) error {
-	resp, err := a.client.ForwardPut(forwarded(ctx), &ForwardPutRequest{Key: key, Value: value})
-	if err != nil {
-		return fromStatus(err)
-	}
-	if !resp.Success {
-		return errors.New("remote put reported failure")
-	}
-	return nil
+	return a.write(ctx, func() error {
+		_, err := a.client.ForwardPut(ctx, &ForwardPutRequest{Key: key, Value: value})
+		return err
+	})
 }
 
 func (a *NodeClientAdapter) ForwardDelete(ctx context.Context, key string) error {
-	resp, err := a.client.ForwardDelete(forwarded(ctx), &ForwardDeleteRequest{Key: key})
+	return a.write(ctx, func() error {
+		_, err := a.client.ForwardDelete(ctx, &ForwardDeleteRequest{Key: key})
+		return err
+	})
+}
+
+// write makes a call that must not be repeated if it may have had an effect. So it
+// first makes sure that there is a connection: without one, nothing was sent.
+func (a *NodeClientAdapter) write(ctx context.Context, call func() error) error {
+	if err := a.connect(ctx); err != nil {
+		return err
+	}
+	err := call()
+	if status.Code(err) == codes.Unavailable { // the connection broke
+		return fmt.Errorf("%w: %w", coordinator.ErrUncertain, err)
+	}
 	if err != nil {
 		return fromStatus(err)
 	}
-	if !resp.Success {
-		return errors.New("remote delete reported failure")
-	}
 	return nil
 }
 
-func (a *NodeClientAdapter) ReplicateEntry(ctx context.Context, entry coordinator.LogEntry) error {
-	ctx = metadata.AppendToOutgoingContext(withShardID(ctx, a.shardID), nodeIDKey, a.selfID)
-	resp, err := a.client.ReplicateEntry(ctx, &ReplicateEntryRequest{Entry: toWire(entry)})
-	if err != nil {
-		return err
+// connect waits for a connection, but not if the last attempt to make one failed.
+func (a *NodeClientAdapter) connect(ctx context.Context) error {
+	wait, cancel := context.WithTimeout(ctx, connectTimeout)
+	defer cancel()
+	for {
+		state := a.conn.GetState()
+		switch state {
+		case connectivity.Ready:
+			return nil
+		case connectivity.TransientFailure, connectivity.Shutdown:
+			return coordinator.ErrUnreachable
+		case connectivity.Idle:
+			a.conn.Connect()
+		}
+		if !a.conn.WaitForStateChange(wait, state) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return coordinator.ErrUnreachable
+		}
 	}
-	if !resp.Success {
-		return fmt.Errorf("follower replication failed: %s", resp.ErrorDetail)
-	}
-	return nil
 }
 
-func (a *NodeClientAdapter) Position(ctx context.Context) (coordinator.Position, error) {
-	var header metadata.MD
-	resp, err := a.client.GetSeqNum(withShardID(ctx, a.shardID), &GetSeqNumRequest{}, grpc.Header(&header))
-	if err != nil {
-		return coordinator.Position{}, err
-	}
-	return coordinator.Position{Term: first(header, termKey), SeqNum: resp.SeqNum}, nil
-}
-
-func (a *NodeClientAdapter) Replay(ctx context.Context, from coordinator.Position, onChunk func(coordinator.ReplayChunk) error) error {
+// FetchSnapshot receives a full copy of the shard this adapter is bound to.
+func (a *NodeClientAdapter) FetchSnapshot(ctx context.Context, onChunk func(coordinator.SnapshotChunk) error) error {
 	// Returning early must end the stream, or the donor would keep it open.
 	ctx, cancel := context.WithCancel(withShardID(ctx, a.shardID))
 	defer cancel()
-
-	ctx = metadata.AppendToOutgoingContext(ctx, termKey, from.Term)
-	stream, err := a.client.Replay(ctx, &ReplayRequest{RecoveringSeqNum: from.SeqNum})
+	stream, err := a.client.Replay(ctx, &ReplayRequest{})
 	if err != nil {
-		return err
+		return fromStatus(err)
 	}
-	header, err := stream.Header()
-	if err != nil {
-		return err
-	}
-
-	for {
+	var term uint64
+	for n := 0; ; n++ {
 		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			return nil
+		} else if err != nil {
+			return fromStatus(err)
 		}
-		if err != nil {
-			return err
+		if n == 0 {
+			header, err := stream.Header()
+			if err != nil {
+				return fromStatus(err)
+			}
+			if term, err = strconv.ParseUint(first(header, termKey), 10, 64); err != nil {
+				return fmt.Errorf("the copy does not name its term: %w", err)
+			}
 		}
-
-		chunk := coordinator.ReplayChunk{
-			Donor:  coordinator.Position{Term: first(header, termKey), SeqNum: msg.SenderSeqNum},
-			Delta:  first(header, deltaKey) != "",
-			IsLast: msg.IsLast,
-		}
+		chunk := coordinator.SnapshotChunk{Index: msg.SenderSeqNum, Term: term, IsLast: msg.IsLast}
 		for _, e := range msg.Entries {
-			chunk.Entries = append(chunk.Entries, fromWire(e))
+			chunk.Entries = append(chunk.Entries, storageengine.Entry{Seq: e.SeqNum, Key: e.Key, Value: e.Value})
 		}
 		if err := onChunk(chunk); err != nil {
 			return err
 		}
-		if chunk.IsLast {
-			return nil
-		}
 	}
-}
-
-func toWire(e coordinator.LogEntry) *LogEntry {
-	return &LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
-}
-
-func fromWire(e *LogEntry) coordinator.LogEntry {
-	return coordinator.LogEntry{Term: e.Term, SeqNum: e.SeqNum, Operation: e.Operation, Key: e.Key, Value: e.Value}
 }

@@ -18,7 +18,9 @@ var errorCodes = []struct {
 	code codes.Code
 }{
 	{coordinator.ErrNotFound, codes.NotFound},
-	{coordinator.ErrReadOnly, codes.FailedPrecondition},
+	{coordinator.ErrNotLeader, codes.FailedPrecondition},
+	{coordinator.ErrBusy, codes.ResourceExhausted},
+	{coordinator.ErrUncertain, codes.Aborted},
 	{coordinator.ErrTooLarge, codes.InvalidArgument},
 	{coordinator.ErrUnavailable, codes.Unavailable},
 	{coordinator.ErrRecovering, codes.Unavailable},

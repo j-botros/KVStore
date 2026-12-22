@@ -10,18 +10,19 @@ KVStore is a distributed, high-performance Key-Value store written in Go. It is 
   - **SSTables (Sorted String Tables):** Immutable on-disk files. Includes CRC32 checksums for data integrity and Bloom Filters for fast point-lookup queries.
   - **Background Operations:** Concurrent memtable flushing and automatic leveled compaction.
 - **RESTful API:** Exposes endpoints to `GET`, `POST`, `PUT`, and `DELETE` key-value pairs. Any node accepts any request and passes it on if needed.
-- **Sharding and Replication:** Keys are split into ranges. Each shard has its own storage engine on each of its nodes, one fixed leader that takes the writes, and followers that receive them asynchronously over gRPC. Nodes that missed writes or lost their disk recover from the others.
+- **Sharding and Replication:** Keys are split into ranges. Each shard has its own storage engine on each of its nodes. They elect a leader with [Raft](pkg/kvstore/raft/README.md), written from scratch, and confirm a write once a majority of them has it. With three nodes, one can crash or lose its disk without losing confirmed writes, and another takes over as leader within about two seconds.
 - **Observability:** Prometheus metrics (`/metrics`), health checks (`/healthz`, `/readyz`) and JSON logs.
 
-There is no automatic leader election: while a shard's leader is down, its keys can be read but not written. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is done and what is not planned.
+Reads are served by any node and can be a moment out of date. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for what is done and what is not planned.
 
 ## Architecture
 
-The system is divided into three layers:
+The system is divided into four layers:
 
 1. **Storage Engine (`pkg/kvstore/storageEngine`)**: The core of the database. It handles the lifecycle of data from the WAL to the Memtable, and eventually flushes data to leveled SSTables. It handles all compaction and background I/O operations safely using atomic variables and read-write mutexes.
-2. **Coordinator (`pkg/kvstore/coordinator`)**: Routes each key to its shard, replicates writes and recovers shards.
-3. **Server (`cmd/kvstore`, `pkg/kvstore/interface`)**: The HTTP and gRPC servers, configuration and observability.
+2. **Raft (`pkg/kvstore/raft`)**: Elects leaders and keeps the logs of a shard's nodes identical.
+3. **Coordinator (`pkg/kvstore/coordinator`)**: Routes each key to its shard, and runs a Raft group for each.
+4. **Server (`cmd/kvstore`, `pkg/kvstore/interface`)**: The HTTP and gRPC servers, configuration and observability.
 
 ## Configuration
 
@@ -29,7 +30,7 @@ The server reads `config.yaml`:
 
 - **Server:** ports, request timeouts, and `data_dir`, where each shard gets its own directory.
 - **Storage Tuning:** `memtable_size_mb`, `sst_size_mb`, `level0_max_size_mb`, `level_size_multiplier`.
-- **Cluster & Sharding:** Define gRPC node addresses, shard key ranges (e.g., `A` to `H`), and leader/follower assignments.
+- **Cluster & Sharding:** Define gRPC node addresses, shard key ranges (e.g., `A` to `H`), and the nodes that hold each shard. `leader` is the node that should lead it when it can; `followers` are the others.
 
 These environment variables override the file, so that all nodes can share one:
 
@@ -76,7 +77,9 @@ docker build -t kvstore .
 kubectl apply -f deploy/kubernetes/kvstore.yaml
 ```
 
-A leader that starts without data first asks its followers for theirs, and refuses requests (503) until all of them, or at least one after 10 seconds, have answered. Start the nodes of a new cluster together.
+A new cluster needs all of its nodes to start. After that, each shard keeps working as long as a majority of its nodes does. Wait until `/readyz` answers 200 on all nodes before you stop or replace one, as Kubernetes does during a rolling update.
+
+Upgrading from a version without Raft: stop all nodes, then start them with the new version. Old and new nodes do not work together.
 
 ### Usage Examples
 
@@ -129,6 +132,7 @@ go test ./pkg/kvstore/storageEngine -run TestScan_SortedOrder -v -count=1
 Each component's README has the commands for its own tests:
 
 - [`pkg/kvstore/storageEngine`](pkg/kvstore/storageEngine/README.md#testing)
+- [`pkg/kvstore/raft`](pkg/kvstore/raft/README.md#testing)
 - [`pkg/kvstore/coordinator`](pkg/kvstore/coordinator/README.md#testing)
 - [`pkg/kvstore/interface/http`](pkg/kvstore/interface/http/README.md#testing)
 - [`pkg/kvstore/interface/grpc`](pkg/kvstore/interface/grpc/README.md#testing)

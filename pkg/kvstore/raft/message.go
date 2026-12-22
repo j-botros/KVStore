@@ -48,7 +48,7 @@ type Message struct {
 
 	// Append: the entry before Entries. Vote: the sender's last entry. Snapshot: the
 	// least it must cover. AppendResp: the newest entry that matches, or the rejected
-	// position. Heartbeat with Admit: the last committed entry.
+	// position. Heartbeat: the last committed entry.
 	Index   uint64
 	LogTerm uint64
 

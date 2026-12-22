@@ -47,10 +47,11 @@ func writeError(w http.ResponseWriter, err error, fallback string) {
 		status int
 	}{
 		{coordinator.ErrNotFound, http.StatusNotFound},
-		{coordinator.ErrReadOnly, http.StatusForbidden},
 		{coordinator.ErrTooLarge, http.StatusRequestEntityTooLarge},
 		{coordinator.ErrUnavailable, http.StatusServiceUnavailable},
 		{coordinator.ErrRecovering, http.StatusServiceUnavailable},
+		{coordinator.ErrBusy, http.StatusServiceUnavailable},
+		{coordinator.ErrUncertain, http.StatusServiceUnavailable},
 		{context.DeadlineExceeded, http.StatusGatewayTimeout},
 	} {
 		if errors.Is(err, m.err) {

@@ -7,14 +7,22 @@ import (
 var (
 	ErrNotFound     = errors.New("key not found")
 	ErrUnknownShard = errors.New("this node does not hold the shard")
-	ErrReadOnly     = errors.New("this node is a follower and does not accept writes for this shard")
+	ErrTooLarge     = errors.New("the key and value are too large")
+	ErrRecovering   = errors.New("the shard is being recovered")
+	ErrBusy         = errors.New("too many writes are waiting for a majority of the nodes")
 
-	ErrUnavailable = errors.New("the node responsible for the key cannot be reached")
-	ErrTooLarge    = errors.New("the key and value are too large")
+	// ErrUnavailable means that no node could serve the request. A write was not done.
+	ErrUnavailable = errors.New("no node that can serve the key is available")
+	// ErrUncertain means that contact was lost while a write was on its way.
+	ErrUncertain = errors.New("the write may or may not have been saved")
 
-	// Reasons to refuse a replicated entry.
-	ErrNotLeader  = errors.New("the sender does not lead this shard")
-	ErrWrongShard = errors.New("the key is outside this shard's range")
-	ErrOutOfSync  = errors.New("entries before this one are missing")
-	ErrRecovering = errors.New("the shard is being recovered")
+	// Between nodes: the write was certainly not done, and another node may do it.
+	ErrNotLeader   = errors.New("this node does not lead the shard")
+	ErrUnreachable = errors.New("the node cannot be reached")
 )
+
+// notDone reports whether err rules out that the write happened, so that it can be
+// tried again. Trying again after any other error could do it twice.
+func notDone(err error) bool {
+	return errors.Is(err, ErrNotLeader) || errors.Is(err, ErrUnreachable)
+}

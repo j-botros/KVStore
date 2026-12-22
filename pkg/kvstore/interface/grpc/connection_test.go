@@ -20,7 +20,7 @@ func TestGRPC_ReconnectsQuickly(t *testing.T) {
 	}
 	addr := lis.Addr().String()
 	lis.Close()
-	a, err := NewNodeClientAdapter("self", addr)
+	a, err := NewNodeClientAdapter(addr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,8 +34,7 @@ func TestGRPC_ReconnectsQuickly(t *testing.T) {
 		t.Skipf("the port was taken meanwhile: %v", err)
 	}
 	s := ggrpc.NewServer(ServerOptions()...)
-	RegisterKVStoreServer(s, NewGRPCServer("peer", coordinator.NewCoordinator(coordinator.NewShardRouter(
-		[]coordinator.ShardNodeConfig{{Leader: &fakeNode{}}}))))
+	RegisterKVStoreServer(s, &stubServer{})
 	go s.Serve(lis)
 	defer s.Stop()
 	start := time.Now()
@@ -59,16 +58,14 @@ func TestGRPC_SilentPeerIsNoticed(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := ggrpc.NewServer(ServerOptions()...)
-	blocked := &fakeNode{get: func(ctx context.Context, _ string) ([]byte, bool, error) {
+	RegisterKVStoreServer(s, &stubServer{get: func(ctx context.Context, _ string) (*ForwardGetResponse, error) {
 		<-ctx.Done()
-		return nil, false, ctx.Err()
-	}}
-	RegisterKVStoreServer(s, NewGRPCServer("peer", coordinator.NewCoordinator(coordinator.NewShardRouter(
-		[]coordinator.ShardNodeConfig{{Leader: blocked}}))))
+		return nil, ctx.Err()
+	}})
 	go s.Serve(&freezingListener{lis, time.Second})
 	defer s.Stop()
 
-	a, err := NewNodeClientAdapter("self", lis.Addr().String())
+	a, err := NewNodeClientAdapter(lis.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

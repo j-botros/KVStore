@@ -1,6 +1,7 @@
 package coordinator
 
 import (
+	"context"
 	"sync"
 	"testing"
 )
@@ -38,14 +39,15 @@ func TestShardRouter_FindShard_Bounds(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.key, func(t *testing.T) {
-			got, err := r.RouteWrite(tc.key)
-			if err != nil {
-				t.Fatalf("RouteWrite(%q): %v", tc.key, err)
+			w := tc.want.(*mockNodeClient)
+			before := len(w.Calls())
+			if err := r.write(context.Background(), write{op: opPut, key: tc.key}); err != nil {
+				t.Fatalf("write(%q): %v", tc.key, err)
 			}
-			if got != tc.want {
-				t.Fatalf("RouteWrite(%q) picked the wrong shard", tc.key)
+			if len(w.Calls()) != before+1 {
+				t.Fatalf("write(%q) went to the wrong shard", tc.key)
 			}
-			got, err = readFrom(r, tc.key)
+			got, err := readFrom(r, tc.key)
 			if err != nil {
 				t.Fatalf("RouteRead(%q): %v", tc.key, err)
 			}
@@ -67,8 +69,8 @@ func TestShardRouter_NoShardForKey(t *testing.T) {
 			if c, err := readFrom(r, "a"); err == nil {
 				t.Errorf("RouteRead(a) = (%v, nil), want error", c)
 			}
-			if c, err := r.RouteWrite("a"); err == nil {
-				t.Errorf("RouteWrite(a) = (%v, nil), want error", c)
+			if err := r.write(context.Background(), write{op: opPut, key: "a"}); err == nil {
+				t.Error("write(a) = nil, want error")
 			}
 		})
 	}
@@ -106,50 +108,10 @@ func TestShardRouter_RoundRobinIsPerShard(t *testing.T) {
 	}
 }
 
-func TestShardRouter_WritesAlwaysGoToLeader(t *testing.T) {
-	n := named(3)
-	r := NewShardRouter([]ShardNodeConfig{
-		{MinKey: "", MaxKey: "", Leader: n[0], Followers: []NodeClient{n[1], n[2]}},
-	})
-	for i := 0; i < 10; i++ {
-		readFrom(r, "k") // interleaved reads must not affect write routing
-		got, err := r.RouteWrite("k")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != n[0] {
-			t.Fatalf("write #%d went to node %d, want leader", i, indexOf(n, got))
-		}
-	}
-}
-
-func TestShardRouter_NoLeader(t *testing.T) {
-	n := named(2)
-	r := NewShardRouter([]ShardNodeConfig{
-		{MinKey: "", MaxKey: "", Leader: nil, Followers: []NodeClient{n[0], n[1]}},
-	})
-	if c, err := r.RouteWrite("k"); err == nil {
-		t.Fatalf("RouteWrite with no leader = (%v, nil), want error", c)
-	}
-	// Reads still work over the followers.
-	for i, w := range []NodeClient{n[0], n[1], n[0]} {
-		got, err := readFrom(r, "k")
-		if err != nil {
-			t.Fatalf("RouteRead #%d: %v", i, err)
-		}
-		if got != w {
-			t.Fatalf("read #%d went to node %d, want %d", i, indexOf(n, got), indexOf(n, w))
-		}
-	}
-}
-
 func TestShardRouter_NoNodes(t *testing.T) {
 	r := NewShardRouter([]ShardNodeConfig{{MinKey: "", MaxKey: ""}})
 	if c, err := readFrom(r, "k"); err == nil {
 		t.Fatalf("RouteRead with no nodes = (%v, nil), want error", c)
-	}
-	if c, err := r.RouteWrite("k"); err == nil {
-		t.Fatalf("RouteWrite with no nodes = (%v, nil), want error", c)
 	}
 }
 

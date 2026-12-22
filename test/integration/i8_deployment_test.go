@@ -110,3 +110,42 @@ func TestI8_GracefulShutdown(t *testing.T) {
 	}
 	c.settle("")
 }
+
+// When a leader is stopped on purpose, clients of the other nodes must not notice: no
+// write fails, and none has to wait for an election, which takes at least a second.
+func TestI8_PlannedStopIsSeamless(t *testing.T) {
+	requireBoot(t)
+	c := newCluster(t, topoSingle(), defaultOpts())
+	c.startAll()
+	c.settle("")
+	leader, n1 := c.node("n0"), c.node("n1")
+
+	stop := make(chan struct{})
+	done := make(chan time.Duration)
+	go func() {
+		var worst time.Duration
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				done <- worst
+				return
+			default:
+			}
+			r, err := n1.put(fmt.Sprintf("ps%04d", i), "v")
+			if err != nil || r.status != http.StatusOK {
+				t.Errorf("PUT %d during the stop: got %v err=%v, want 200", i, r, err)
+			}
+			worst = max(worst, r.dur)
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+	leader.signal(syscall.SIGTERM)
+	if !leader.waitExit(15 * time.Second) {
+		t.Error("still running 15s after SIGTERM")
+	}
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	if worst := <-done; worst > 900*time.Millisecond {
+		t.Errorf("a write took %v", worst)
+	}
+}

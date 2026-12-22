@@ -748,8 +748,6 @@ func (cw *compactionWriter) abort() {
 // compactionSrc represents a source iterator for merging two streams of entries during compaction.
 // It is used in the storage engine to efficiently merge a source SSTable with overlapping SSTables from the next level.
 type compactionSrc struct {
-	prunedSeq uint64 // highest seq of a dropped tombstone
-
 	// Stream A: source SST from lvlIdx
 	srcSst  *sst
 	srcFile *os.File
@@ -1018,7 +1016,6 @@ func (newSst *sst) compact(src *compactionSrc, isLastLevel bool) error {
 		// Tombstone pruning: at the last level there are no deeper levels to
 		// shadow, so a tombstone entry serves no purpose and can be dropped.
 		if isLastLevel && src.pending.tombstone {
-			src.prunedSeq = max(src.prunedSeq, src.pending.seq)
 			continue
 		}
 

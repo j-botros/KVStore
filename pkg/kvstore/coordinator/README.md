@@ -19,12 +19,12 @@ The coordinator layer **never imports** `interface/grpc` or `interface/http`. Tr
 | File | Purpose |
 |---|---|
 | `coordinator.go` | `Coordinator`: picks the shard for a key, or passes the request on; `NodeClient` interface |
-| `shard.go` | `Shard`: this node's copy of one shard, with its own storage engine |
+| `shard.go` | `Shard`: this node's copy of one shard. Reads, writes, and who leads |
+| `group.go` | Runs the shard's Raft group: disk, messages, applying writes, compacting the log |
+| `outbox.go` | Sends Raft messages to one other node |
+| `snapshot.go` | Full copies for nodes that are too far behind |
+| `command.go` | How a write is stored in the Raft log |
 | `shard_router.go` | `ShardRouter`: finds nodes for shards this node does not hold |
-| `replicator.go` | Sends a leader's writes to one follower, in order |
-| `recovery.go` | Brings a shard that is behind, empty or damaged up to date |
-| `replication_stats.go` | Replication state for metrics and the readiness check |
-| `log_entry.go` | `LogEntry`, the unit of replication, and its size limit |
 | `coordinator_errors.go` | Sentinel errors |
 
 ---
@@ -33,7 +33,9 @@ The coordinator layer **never imports** `interface/grpc` or `interface/http`. Tr
 
 ### Shards
 
-A shard is a key range. The lower bound is inclusive and the **upper bound is exclusive**; an empty bound means no limit. Each shard has one leader and any number of followers, all fixed in `config.yaml`. A node can lead some shards and follow others, and keeps a separate storage engine for each.
+A shard is a key range. The lower bound is inclusive and the **upper bound is exclusive**; an empty bound means no limit. `config.yaml` says which nodes hold a shard. They form a [Raft](../raft/README.md) group and elect one of them as leader. A node keeps a separate storage engine and Raft log for each of its shards.
+
+The node listed as `leader` is the preferred one. It usually wins the first election, and gets the leadership back once it has kept up for ten seconds. This spreads the leaders over the nodes.
 
 ### `NodeClient` interface
 
@@ -45,31 +47,38 @@ A shard is a key range. The lower bound is inclusive and the **upper bound is ex
 
 | | This node leads the shard | This node follows it | This node does not hold it |
 |---|---|---|---|
-| **Read** | local | local; from the leader while recovering | any node of the shard, round-robin; the next one if it is unavailable |
-| **Write** | local, then replicated | passed on to the leader | passed on to the leader |
+| **Read** | local | local; from another node until it has caught up | any node of the shard, round-robin; the next one if it is unavailable |
+| **Write** | through the Raft log | passed on to the leader | passed on to the shard's nodes until one of them leads |
 
-A write is acknowledged once the **leader** has it. Replication happens afterwards, so a read from a follower can return an older value, and a leader that loses its disk loses writes that no follower had received.
+**Writes** are confirmed once a majority of the shard's nodes has them on disk and the leader has applied them. With three nodes, one can fail without losing a confirmed write or stopping the shard.
 
----
+**Reads** come from the local copy, which can be a moment behind the leader's, so a read right after a write can return the old value. A node that is cut off keeps serving what it has.
 
-## Replication
+A request that another node passed on is never passed on again, so nodes that disagree about the leader cannot send it in circles.
 
-Every write gets the storage engine's next sequence number. The leader keeps a queue per follower and sends entries in order, retrying until the follower has them. The queue holds at most 10,000 entries or 64 MiB; past that the oldest are dropped and the follower has to recover.
-
-A follower applies an entry only if it directly follows its last one. It ignores entries it already has and starts a recovery if any are missing.
-
-A **term** names one history of a shard's log. Sequence numbers are only comparable within a term, so a leader that lost data starts a new one if a follower may still have writes it lost. Followers on another term take a full copy.
+If the leader fails, a write waits up to five seconds for a new one. It is only tried again if it was certainly not done. If contact is lost while the leader works on it, the client gets `ErrUncertain`, because trying again could undo a newer write.
 
 ---
 
-## Recovery
+## Leader election
 
-`Coordinator.Start` checks every shard at startup, and followers compare themselves with their leader every 5 seconds.
+Followers that hear nothing from the leader for one to two seconds elect a new one. The one with the newest log wins, so no confirmed write is lost. Without a majority of nodes, the shard takes no writes, but its nodes still serve reads.
 
-- **Follower** behind, empty, damaged or on another term: copies from the leader. It gets only the missing entries if the leader still has them, otherwise the whole shard. An empty leader never overwrites a follower that has data.
-- **Leader** empty or damaged: copies from its most up-to-date follower. It refuses requests with `ErrRecovering` until all followers have answered, or at least one after 10 seconds. Serving earlier could lose the data the followers still have.
+A node that is stopped on purpose hands its shards to other nodes first (`HandOver`), which clients do not notice.
 
-A full copy is installed in one step, so a crash in the middle leaves the old data in place.
+If a node cannot write to its disk, it pauses and retries every second. Meanwhile another node takes over.
+
+---
+
+## Data on disk
+
+The index of a write in the Raft log is its sequence number in the storage engine. The Raft log is synced for each batch of writes. The engine is not (`ApplyUnsynced`): what a crash undoes there is applied again from the Raft log. `openLog` brings the two together at startup.
+
+The log is compacted down to 32 MiB when it exceeds 64 MiB. A node that is further behind than that gets a full copy of the shard, which replaces its data in one step.
+
+A node whose disk is new, wiped or damaged gets everything from the others before it serves reads or counts towards a majority. A **new cluster needs all of its nodes** to start, because until all have answered, one of them might hold data that the others lost.
+
+Data from before Raft is taken over at the first start: the newest copy wins, and the other nodes get a full copy of it. All nodes have to be upgraded together.
 
 ---
 
@@ -81,11 +90,12 @@ A full copy is installed in one step, so a crash in the middle leaves the old da
 |---|---|
 | `ErrNotFound` | The key does not exist |
 | `ErrTooLarge` | Key and value together exceed 16 MiB |
-| `ErrUnavailable` | The node responsible for the key cannot be reached |
-| `ErrRecovering` | The shard is being recovered |
-| `ErrReadOnly` | This node follows the shard and knows no leader to pass the write to |
+| `ErrUnavailable` | No node could serve the request. A write was not done |
+| `ErrUncertain` | Contact was lost during a write, so it may or may not have been saved |
+| `ErrBusy` | Too many writes are waiting for a majority |
+| `ErrRecovering` | This node's copy is not usable yet |
 | `ErrUnknownShard` | A peer asked for a shard this node does not hold |
-| `ErrNotLeader`, `ErrWrongShard`, `ErrOutOfSync` | Reasons to refuse a replicated entry |
+| `ErrNotLeader`, `ErrUnreachable` | Between nodes: the write was not done, and another node may do it |
 
 ---
 
@@ -97,21 +107,11 @@ Run from the repository root:
 # All coordinator tests
 go test ./pkg/kvstore/coordinator -v -count=1
 
-# With the race detector (replication is asynchronous)
+# With the race detector (recommended; every node runs several goroutines)
 go test ./pkg/kvstore/coordinator -race -count=1
 
-# Startup recovery tests only
-go test ./pkg/kvstore/coordinator -run TestRecoverIfNeeded -v -count=1
-
-# A single test
-go test ./pkg/kvstore/coordinator -run TestRecoverIfNeeded_FollowerRecoversEmptyDisk -v -count=1
+# Clusters of three nodes that fail in different ways
+go test ./pkg/kvstore/coordinator -run TestCluster -v -count=1
 ```
 
-Tests use `mockNodeClient` (in `coordinator_test.go`) in place of real gRPC peers, backed by a real storage engine in a temp directory.
-
----
-
-## Not implemented
-
-- **Leader election:** leaders are fixed in the config, so a shard accepts no writes while its leader is down.
-- **Quorum writes:** waiting for followers before acknowledging a write.
+`cluster_test.go` runs whole clusters in one process, with real storage in temp directories and a network that tests can cut. `routing_test.go` uses `mockNodeClient` in place of other nodes.

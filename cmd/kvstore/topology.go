@@ -95,16 +95,10 @@ func validateCluster(c clusterConfig) error {
 	return nil
 }
 
-// localShard is a shard this node replicates, with its role in it.
-type localShard struct {
-	shardConfig
-	isLeader bool
-}
-
 // topology is this node's view of the cluster, resolved from the shard config.
 // It holds node IDs only; main.go resolves them to gRPC addresses and dials them.
 type topology struct {
-	local  []localShard  // shards this node leads or follows
+	local  []shardConfig // shards this node has a copy of
 	remote []shardConfig // shards handed to the ShardRouter
 }
 
@@ -112,12 +106,9 @@ type topology struct {
 func resolveTopology(cfg config, nodeID string) topology {
 	var t topology
 	for _, s := range cfg.Cluster.Shards {
-		switch {
-		case s.Leader == nodeID:
-			t.local = append(t.local, localShard{shardConfig: s, isLeader: true})
-		case slices.Contains(s.Followers, nodeID):
-			t.local = append(t.local, localShard{shardConfig: s})
-		default:
+		if s.Leader == nodeID || slices.Contains(s.Followers, nodeID) {
+			t.local = append(t.local, s)
+		} else {
 			t.remote = append(t.remote, s)
 		}
 	}

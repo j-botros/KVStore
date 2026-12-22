@@ -75,6 +75,7 @@ type Raft struct {
 	lead    string // the current leader, or ""
 	commit  uint64
 	applied uint64
+	seen    uint64 // newest commit index heard of, which may be ahead of commit
 
 	elapsed int // ticks since the last sign of a leader, or since the last quorum check
 	timeout int // elapsed ticks that start an election
@@ -136,7 +137,9 @@ func New(cfg Config) *Raft {
 	}
 	r.state.Term = max(r.state.Term, r.log.lastTerm())
 	r.resetTimer()
-	if cfg.ID == cfg.Preferred { // so that it usually wins the first election
+	if len(cfg.Members) == 1 {
+		r.timeout = 1 // no one to wait for
+	} else if cfg.ID == cfg.Preferred { // so that it usually wins the first election
 		r.timeout = max(1, cfg.ElectionTicks/4+cfg.Rand(max(1, cfg.ElectionTicks/4)))
 	}
 	return r
@@ -169,6 +172,32 @@ func (r *Raft) LastIndex() uint64 { return r.log.last() }
 
 // EntryTerm returns the term of an entry, or false if it was compacted.
 func (r *Raft) EntryTerm(i uint64) (uint64, bool) { return r.log.term(i) }
+
+// CaughtUp reports whether the state machine holds everything this node knows to be
+// committed, and a leader has told it what that is.
+func (r *Raft) CaughtUp() bool {
+	return r.state.Joined && !r.state.Repair && r.lead != "" && r.applied >= max(r.commit, r.seen) &&
+		(r.role != leader || r.log.matches(r.commit, r.state.Term))
+}
+
+// Repairing reports whether the state machine cannot be trusted. See State.Repair.
+func (r *Raft) Repairing() bool { return r.state.Repair }
+
+// Lag returns how many committed entries the state machine lacks, as far as this
+// node knows.
+func (r *Raft) Lag() uint64 { return max(r.commit, r.seen) - min(r.applied, max(r.commit, r.seen)) }
+
+// Floor returns, on the leader, the last entry that every node in touch has. Entries
+// after it may still have to be sent.
+func (r *Raft) Floor() uint64 {
+	floor := r.log.last()
+	for _, p := range r.peers {
+		if p.round+uint64(r.cfg.ElectionTicks) > r.round {
+			floor = min(floor, p.match)
+		}
+	}
+	return floor
+}
 
 // Behind returns, on the leader, how many entries each other node still lacks.
 func (r *Raft) Behind() map[string]uint64 {
@@ -424,6 +453,10 @@ func (r *Raft) Step(m Message) {
 			r.becomeFollower(m.Term, m.From)
 		}
 		r.elapsed = 0
+		r.seen = max(r.seen, m.Commit)
+		if m.Type == MsgHeartbeat {
+			r.seen = max(r.seen, m.Index)
+		}
 		switch m.Type {
 		case MsgAppend:
 			r.handleAppend(m)
@@ -624,6 +657,7 @@ func (r *Raft) handleSnapshot(m Message) {
 		r.reply(Message{Type: MsgAppendResp, To: m.From, Index: r.commit, Round: m.Round})
 		return
 	}
+	r.seen = max(r.seen, m.Index)
 	r.snapshot = &m
 	r.reply(Message{Type: MsgHeartbeatResp, To: m.From, Round: m.Round})
 }
@@ -759,13 +793,14 @@ func (r *Raft) sendAppend(id string, p *peer, evenEmpty bool) {
 }
 
 func (r *Raft) sendHeartbeat(id string, p *peer) {
-	m := Message{Type: MsgHeartbeat, To: id, Commit: min(p.match, r.commit), Round: r.round}
+	// Commit must not exceed what the node is known to have. Index tells it how far the
+	// group is.
+	term, _ := r.log.term(r.commit)
+	m := Message{Type: MsgHeartbeat, To: id, Commit: min(p.match, r.commit), Index: r.commit, LogTerm: term, Round: r.round}
 	// Let a node join once it has every committed entry. The confirmed round makes
 	// sure of "every": it proves that no newer leader committed something with the
 	// help of what this node has forgotten.
-	if p.blank && p.match >= r.commit && r.log.matches(r.commit, r.state.Term) && r.confirmedRound() >= p.joinFrom {
-		m.Admit, m.Index, m.LogTerm = true, r.commit, r.state.Term
-	}
+	m.Admit = p.blank && p.match >= r.commit && term == r.state.Term && r.confirmedRound() >= p.joinFrom
 	r.send(m)
 }
 

@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -37,53 +38,80 @@ func expectFailFast(t *testing.T, what string, r result, err error, timeout time
 	}
 }
 
-// T-multi: with shard-2's leader (kvstore-1) down, writes to shard-2 fail fast
-// through every other node, reads of shard-2 data are still served by its
-// followers, and the other shards keep working.
+// failoverTimeout is how long a write may take while the shard elects a new leader.
+const failoverTimeout = 5 * time.Second
+
+// putDuringFailover checks that a write succeeds although the shard's leader just died.
+func putDuringFailover(t *testing.T, n *node, key, value string) {
+	t.Helper()
+	r, err := n.put(key, value)
+	if err != nil || r.status != http.StatusOK || r.dur > failoverTimeout {
+		t.Errorf("PUT %q via %s with the leader down: got %v err=%v, want 200 within %v", key, n.id, r, err, failoverTimeout)
+	}
+}
+
+// T-multi: with shard-2's leader (kvstore-1) down, the shard gets a new leader, so
+// reads and writes keep working through every other node, in all shards. Once
+// kvstore-1 is back and has caught up, it leads its shard again.
 func TestI6_ShardLeaderDown(t *testing.T) {
 	requireBoot(t)
 	c := newCluster(t, topoMulti(), defaultOpts())
 	c.startAll()
 	c.settle(bugB6)
 	k0, k1, k2 := c.node("kvstore-0"), c.node("kvstore-1"), c.node("kvstore-2")
-
 	k1.mustPut(t, bugB6, "K-before", "kept")
-	for _, n := range []*node{k0, k2} {
-		if err := eventually(t, replTimeout, func() error { return n.hasValue("K-before", "kept") }); err != nil {
-			t.Fatalf("%s: shard-2 write never reached %s: %v", bugB6, n.id, err)
-		}
-	}
 
 	k1.kill()
-	putTimeout := time.Duration(c.opts.putS) * time.Second
-	delTimeout := time.Duration(c.opts.deleteS) * time.Second
+	putDuringFailover(t, k0, "K-during", "0")
+	putDuringFailover(t, k2, "K-during", "2")
 	for _, n := range []*node{k0, k2} {
-		r, err := n.put("K-during", "x")
-		expectFailFast(t, fmt.Sprintf("PUT shard-2 key via %s with leader kvstore-1 down", n.id), r, err, putTimeout, http.StatusServiceUnavailable)
-		r, err = n.del("K-before")
-		expectFailFast(t, fmt.Sprintf("DELETE shard-2 key via %s with leader kvstore-1 down", n.id), r, err, delTimeout, http.StatusServiceUnavailable)
-		if err := n.hasValue("K-before", "kept"); err != nil {
-			t.Errorf("read of shard-2 data on follower %s with its leader down: %v", n.id, err)
+		for _, key := range []string{"A-during", "R-during"} {
+			putDuringFailover(t, n, key, n.id)
 		}
+	}
+	for _, n := range []*node{k0, k2} {
+		if err := eventually(t, replTimeout, func() error {
+			return errors.Join(n.hasValue("K-before", "kept"), n.hasValue("K-during", "2"),
+				n.hasValue("A-during", k2.id), n.hasValue("R-during", k2.id))
+		}); err != nil {
+			t.Error(err)
+		}
+	}
+	if r, err := k0.del("K-before"); err != nil || r.status != http.StatusOK {
+		t.Errorf("DELETE via the new leader's peers: %v err=%v", r, err)
 	}
 
-	// Shards 1 and 3 are unaffected (their leaders are up; replication to the
-	// downed kvstore-1 fails silently).
-	for _, key := range []string{"A-during", "R-during"} {
-		w := c.leaderOf(key)
-		other := k0
-		if w == k0 {
-			other = k2
-		}
-		other.mustPut(t, bugB6, key, "ok")
-		if err := w.hasValue(key, "ok"); err != nil {
-			t.Errorf("%s: %v", bugB6, err)
-		}
+	c.startNode(k1)
+	if err := eventually(t, replTimeout, func() error {
+		return errors.Join(k1.hasValue("K-during", "2"), k1.isAbsent("K-before"))
+	}); err != nil {
+		t.Errorf("the old leader did not catch up: %v", err)
 	}
+	// It is handed the shard after keeping up for ten seconds.
+	if err := eventually(t, 2*replTimeout, func() error {
+		if !strings.Contains(k1.logs(), `"leader":"kvstore-1"`) || !strings.Contains(lastLeaderLine(k1, "shard-2"), `"leader":"kvstore-1"`) {
+			return errors.New("kvstore-1 does not lead shard-2 again")
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
+	k0.mustPut(t, "", "K-after", "x")
 }
 
-// T-single: with the leader down, followers keep serving reads, and proxied writes
-// fail fast; after the leader returns, proxied writes work again.
+// lastLeaderLine returns the last log line of a node about a shard's leader.
+func lastLeaderLine(n *node, shard string) string {
+	last := ""
+	for _, l := range strings.Split(n.logs(), "\n") {
+		if strings.Contains(l, "leader") && strings.Contains(l, `"shard":"`+shard+`"`) {
+			last = l
+		}
+	}
+	return last
+}
+
+// T-single: the shard survives the loss of its leader, but not of a second node: then
+// there is no majority. Writes must fail with 503 in time, and reads keep working.
 func TestI6_LeaderDown(t *testing.T) {
 	requireBoot(t)
 	c := newCluster(t, topoSingle(), defaultOpts())
@@ -97,29 +125,40 @@ func TestI6_LeaderDown(t *testing.T) {
 		leader.mustPut(t, "", k, "v-"+k)
 		want[k] = "v-" + k
 	}
+
+	leader.kill()
+	putDuringFailover(t, n1, "ld00", "during")
+	want["ld00"] = "during"
+	n2.mustDel(t, "", "ld01")
+	delete(want, "ld01")
 	awaitModel(t, "", n1, 10, "ld%02d", want)
 	awaitModel(t, "", n2, 10, "ld%02d", want)
 
-	leader.kill()
-	putTimeout := time.Duration(c.opts.putS) * time.Second
-	delTimeout := time.Duration(c.opts.deleteS) * time.Second
-	r, err := n1.put("ld-during", "x")
-	expectFailFast(t, "PUT via follower n1 with leader down", r, err, putTimeout, http.StatusServiceUnavailable)
-	r, err = n2.del("ld00")
-	expectFailFast(t, "DELETE via follower n2 with leader down", r, err, delTimeout, http.StatusServiceUnavailable)
+	n2.kill()
+	// The first write can still find a leader that has not noticed yet. It then waits for
+	// a majority until its timeout.
+	r, err := n1.put("ld-alone", "x")
+	if err != nil || (r.status != http.StatusServiceUnavailable && r.status != http.StatusGatewayTimeout) {
+		t.Errorf("PUT without a majority: got %v err=%v, want 503 or 504", r, err)
+	}
+	r, err = n1.put("ld-alone", "x")
+	expectFailFast(t, "PUT without a majority", r, err, 5*time.Second, http.StatusServiceUnavailable)
+	r, err = n1.del("ld02")
+	expectFailFast(t, "DELETE without a majority", r, err, 5*time.Second, http.StatusServiceUnavailable)
 	checkModel(t, "", n1, 10, "ld%02d", want)
-	checkModel(t, "", n2, 10, "ld%02d", want)
 
 	c.startNode(leader)
+	c.startNode(n2)
 	c.settle("")
 	n1.mustPut(t, "", "ld-after", "back")
-	if err := leader.hasValue("ld-after", "back"); err != nil {
-		t.Errorf("after leader restart: %v", err)
+	for _, n := range c.nodes {
+		awaitModel(t, "", n, 10, "ld%02d", want)
 	}
 }
 
 // A leader that accepts connections but never answers (SIGSTOP) must not hang
-// proxied requests: they end at the configured put/delete timeout with 504.
+// requests: they end in time, and soon succeed through a new leader. When the old one
+// wakes up, it must not disturb anything.
 func TestI6_TimeoutsRespected(t *testing.T) {
 	requireBoot(t)
 	o := defaultOpts()
@@ -129,31 +168,30 @@ func TestI6_TimeoutsRespected(t *testing.T) {
 	c.settle("")
 	leader, n1, n2 := c.node("n0"), c.node("n1"), c.node("n2")
 	leader.mustPut(t, "", "to-key", "v")
-	if err := eventually(t, replTimeout, func() error { return n2.hasValue("to-key", "v") }); err != nil {
-		t.Fatal(err)
-	}
 
 	leader.pause()
 	t.Cleanup(leader.resume)
 	r, err := n1.put("to-key", "w")
-	expectFailFast(t, "PUT via follower n1 with leader frozen", r, err, 2*time.Second, http.StatusGatewayTimeout)
-	r, err = n2.del("to-key")
-	expectFailFast(t, "DELETE via follower n2 with leader frozen", r, err, 2*time.Second, http.StatusGatewayTimeout)
-	// Reads are local on followers and must not be affected.
-	if err := n2.hasValue("to-key", "v"); err != nil {
-		t.Errorf("follower read while leader frozen: %v", err)
+	if err != nil || (r.status != http.StatusGatewayTimeout && r.status != http.StatusServiceUnavailable) || r.dur > 2*time.Second+slack {
+		t.Errorf("PUT with the leader frozen: got %v err=%v, want 504 or 503 in time", r, err)
 	}
-
-	leader.resume()
-	if err := eventually(t, settleTimeout, func() error {
-		r, err := n1.put("to-after", "ok")
+	if err := eventually(t, failoverTimeout, func() error {
+		r, err := n2.put("to-key", "x")
 		if err != nil || r.status != http.StatusOK {
-			return fmt.Errorf("PUT via n1 after leader resumed: %v err=%v", r, err)
+			return fmt.Errorf("PUT via n2 with the leader frozen: %v err=%v", r, err)
 		}
 		return nil
 	}); err != nil {
 		t.Error(err)
 	}
+
+	leader.resume()
+	for _, n := range c.nodes {
+		if err := eventually(t, replTimeout, func() error { return n.hasValue("to-key", "x") }); err != nil {
+			t.Error(err)
+		}
+	}
+	leader.mustPut(t, "", "to-after", "ok")
 }
 
 // Invalid configs make the binary exit non-zero with a message naming the problem.

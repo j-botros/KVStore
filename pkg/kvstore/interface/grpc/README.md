@@ -1,10 +1,14 @@
 # `interface/grpc` package
 
-gRPC transport between KVStore nodes. `GRPCServer` serves the `KVStore` service defined in `kvstore.proto` (request forwarding, replication, sequence numbers, and snapshot `Replay`). `NodeClientAdapter` is the client side and implements `coordinator.NodeClient`.
+gRPC transport between KVStore nodes. `GRPCServer` serves the `KVStore` service defined in `kvstore.proto` (request forwarding, sequence numbers, and `Replay`, which sends a full copy of a shard). `NodeClientAdapter` is the client side and implements `coordinator.NodeClient`.
+
+`raft_service.go` adds a second service for Raft messages. It is written by hand, because it needs no generated types.
 
 `kvstore.pb.go` and `kvstore_grpc.pb.go` are generated from `kvstore.proto`; regenerate them with `protoc` rather than editing them by hand.
 
-Some values travel as gRPC metadata and are not in `kvstore.proto`; `metadata.go` defines them: the shard ID, the sender's node ID, the log's term, whether a `Replay` holds only missing entries, and how often a request was forwarded. A request forwarded more than twice is refused, because then the nodes' configs disagree.
+The shard ID, and the term of a full copy, travel as gRPC metadata and are not in `kvstore.proto`; `metadata.go` defines them. `ReplicateEntry` and `Heartbeat` are left over from before Raft and not implemented.
+
+Before `NodeClientAdapter` sends a write, it makes sure that there is a connection. So it can tell a write that was certainly not done (`ErrUnreachable`) from one whose outcome is unknown (`ErrUncertain`).
 
 ---
 
