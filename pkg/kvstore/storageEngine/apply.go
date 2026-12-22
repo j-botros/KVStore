@@ -101,30 +101,9 @@ func (e *StorageEngine) flushIfFullLocked() {
 	}
 }
 
-// Term names the history this engine's log belongs to. Two engines with the same
-// term hold the same write at every sequence number both have reached. It is ""
-// until SetTerm or a snapshot sets it.
+// Term returns the name of the snapshot this engine's data started as, or "" if it
+// did not start as one. It survives restarts.
 func (e *StorageEngine) Term() string {
 	t, _ := e.term.Load().(string)
 	return t
-}
-
-// SetTerm durably starts a new history for the engine's log.
-func (e *StorageEngine) SetTerm(term string) error {
-	old := e.Term()
-	e.term.Store(term)
-	if err := e.saveManifest(); err != nil {
-		e.term.Store(old)
-		return fmt.Errorf("SetTerm: %w", err)
-	}
-	return nil
-}
-
-func (e *StorageEngine) raisePrunedSeq(seq uint64) {
-	for {
-		old := e.prunedSeq.Load()
-		if seq <= old || e.prunedSeq.CompareAndSwap(old, seq) {
-			return
-		}
-	}
 }

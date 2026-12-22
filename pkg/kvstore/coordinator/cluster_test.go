@@ -469,12 +469,16 @@ func TestCluster_DataFromBeforeRaft(t *testing.T) {
 		keys int
 	}{"n0": {"0000000001-aaaaaaaa", 9}, "n1": {"0000000002-bbbbbbbb", 5}, "n2": {"0000000002-bbbbbbbb", 4}} {
 		e := openEngineIn(t, c.dirs[id])
+		w, err := e.NewSnapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
 		for i := range old.keys {
-			if err := e.Put(fmt.Sprintf("k%d", i), []byte(old.term)); err != nil {
+			if err := w.Add([]storageengine.Entry{{Seq: uint64(i + 1), Key: fmt.Sprintf("k%d", i), Value: []byte(old.term)}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := e.SetTerm(old.term); err != nil {
+		if err := w.Commit(uint64(old.keys), old.term); err != nil {
 			t.Fatal(err)
 		}
 		e.Close()

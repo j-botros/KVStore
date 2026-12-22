@@ -19,7 +19,6 @@ const (
 type manifest struct {
 	Files      []manifestFile `json:"files"`
 	FlushedSeq uint64         `json:"flushed_seq"` // highest seq that has left the WAL
-	PrunedSeq  uint64         `json:"pruned_seq"`  // highest seq of a tombstone no longer stored
 	Term       string         `json:"term"`        // see StorageEngine.Term
 }
 
@@ -93,6 +92,5 @@ func (e *StorageEngine) saveManifest() error {
 		}
 	}
 	e.sstables.mu.RUnlock()
-	m.PrunedSeq = e.prunedSeq.Load() // read last, so it covers the files above
 	return writeManifest(e.dir, m)
 }

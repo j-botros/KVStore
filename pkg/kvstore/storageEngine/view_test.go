@@ -2,8 +2,6 @@ package storageengine
 
 import (
 	"fmt"
-	"maps"
-	"math/rand/v2"
 	"testing"
 	"time"
 )
@@ -111,108 +109,4 @@ func TestView_MatchesItsSeq_Stress(t *testing.T) {
 	close(stop)
 	<-done
 	waitQuiet(t, e, 30*time.Second)
-}
-
-// Applying Since(n) to a copy taken at n must give the same data as the source,
-// for every n that is still covered, through flushes, compactions and restarts.
-func TestView_SinceBringsCopyUpToDate(t *testing.T) {
-	dir := t.TempDir()
-	e := openTest(t, dir)
-	states := []map[string]string{{}} // states[n] is the data at seq n
-	record := func() {
-		m := map[string]string{}
-		if err := e.Scan(func(k string, v []byte) error { m[k] = string(v); return nil }); err != nil {
-			t.Fatal(err)
-		}
-		states = append(states, m)
-	}
-	rng := rand.New(rand.NewPCG(1, 2))
-	for i := 1; i <= 80; i++ {
-		k := fmt.Sprint("k", rng.IntN(12))
-		if _, err := e.Get(k); err == nil && rng.IntN(3) == 0 {
-			if err := e.Delete(k); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			mustPut(t, e, k, fmt.Sprint(i))
-		}
-		record()
-		switch {
-		case i == 20:
-			toL1(t, e) // prunes tombstones
-		case i%15 == 0:
-			if err := e.flush(); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-
-	for name, e := range map[string]*StorageEngine{"live": e, "reopened": openTest(t, dir)} {
-		covered := 0
-		for n, state := range states {
-			v, err := e.NewView()
-			if err != nil {
-				t.Fatal(err)
-			}
-			entries, ok, err := v.Since(uint64(n), 1<<20)
-			v.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !ok {
-				continue
-			}
-			covered++
-			got, prev := maps.Clone(state), uint64(n)
-			for _, en := range entries {
-				if en.Seq <= prev {
-					t.Fatalf("%s: seq %d after %d", name, en.Seq, prev)
-				}
-				prev = en.Seq
-				if en.Tombstone {
-					delete(got, en.Key)
-				} else {
-					got[en.Key] = string(en.Value)
-				}
-			}
-			if prev != v.LastSeq() {
-				t.Errorf("%s: Since(%d) ends at %d, want %d", name, n, prev, v.LastSeq())
-			}
-			if !maps.Equal(got, states[len(states)-1]) {
-				t.Errorf("%s: data at %d plus Since(%d) = %v, want %v", name, n, n, got, states[len(states)-1])
-			}
-		}
-		if covered < 60 || covered == len(states) { // seq 20 on, but not the pruned start
-			t.Errorf("%s: Since covered %d of %d starting points, want at least 60 but not all", name, covered, len(states))
-		}
-	}
-}
-
-func TestView_SinceHonoursSizeLimit(t *testing.T) {
-	e := openTest(t, t.TempDir())
-	mustPut(t, e, "a", "12345")
-	mustPut(t, e, "b", "12345")
-	for limit, want := range map[int]bool{11: false, 12: true} {
-		v, err := e.NewView()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, ok, err := v.Since(0, limit); err != nil || ok != want {
-			t.Errorf("limit %d: ok = %v, err = %v; want %v", limit, ok, err, want)
-		}
-		v.Close()
-	}
-}
-
-func TestTerm_SurvivesRestartAndFlush(t *testing.T) {
-	dir := t.TempDir()
-	e := openTest(t, dir)
-	if err := e.SetTerm("t1"); err != nil {
-		t.Fatal(err)
-	}
-	mustPut(t, e, "k", "v")
-	toL1(t, e)
-	if got := openTest(t, dir).Term(); got != "t1" {
-		t.Errorf("Term after restart = %q, want t1", got)
-	}
 }

@@ -71,7 +71,7 @@ func (w *SnapshotWriter) writeSst() error {
 }
 
 // Commit replaces all of the engine's data with the snapshot and sets its last
-// sequence number and term. If the process dies midway, the next start finds either the
+// sequence number and term, see StorageEngine.Term. If the process dies midway, the next start finds either the
 // old data or the complete snapshot.
 func (w *SnapshotWriter) Commit(lastSeq uint64, term string) error {
 	if w.maxSeq > lastSeq {
@@ -80,9 +80,7 @@ func (w *SnapshotWriter) Commit(lastSeq uint64, term string) error {
 	if err := w.writeSst(); err != nil {
 		return err
 	}
-	// A snapshot holds no tombstones, so as far as this engine knows, any up to
-	// lastSeq may be missing.
-	m := manifest{Files: w.files, FlushedSeq: lastSeq, PrunedSeq: lastSeq, Term: term}
+	m := manifest{Files: w.files, FlushedSeq: lastSeq, Term: term}
 	if err := writeManifest(w.dir, m); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
@@ -114,7 +112,6 @@ func (w *SnapshotWriter) Commit(lastSeq uint64, term string) error {
 	e.active, e.immutables = fresh.active, fresh.immutables
 	e.nextSeq, e.nextFileNumber = fresh.nextSeq, fresh.nextFileNumber
 	e.flushedSeq.Store(fresh.flushedSeq.Load())
-	e.prunedSeq.Store(fresh.prunedSeq.Load())
 	e.term.Store(fresh.Term())
 	e.keysTotal.Store(fresh.keysTotal.Load())
 	e.dataBytes.Store(fresh.dataBytes.Load())
