@@ -86,7 +86,7 @@ func TestWal_WritesAfterTornTailSurviveNextRestart(t *testing.T) {
 			e = openTest(t, dir)
 			assertValue(t, e, "before", "1")
 			assertValue(t, e, "after", "2")
-			if got, err := os.ReadFile(walFile + corruptSuffix); err != nil || !bytes.Equal(got, tail) {
+			if got, err := os.ReadFile(walFile + tornSuffix); err != nil || !bytes.Equal(got, tail) {
 				t.Errorf("discarded bytes saved = (%x, %v), want %x", got, err, tail)
 			}
 			if _, err := os.Stat(filepath.Dir(walFile)); err != nil {
@@ -109,7 +109,9 @@ func TestFlush_ResumesAfterRestart(t *testing.T) {
 		mustPut(t, e, "only-"+v, v)
 		e.mu.Lock()
 		if v != "v3" {
-			e.rotateLocked()
+			if err := e.rotateLocked(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		e.mu.Unlock()
 	}
@@ -539,5 +541,106 @@ func TestClose_StopsBackgroundWork(t *testing.T) {
 	e = openTest(t, dir)
 	for i := 40; i < 60; i++ {
 		assertValue(t, e, fmt.Sprintf("k%02d", i%20), fmt.Sprint(i))
+	}
+}
+
+// A crash may undo entries applied without a sync, but only from some point on. The
+// engine must then report exactly what is left, and take the rest again.
+func TestApplyUnsynced_CrashLosesOnlyTheEnd(t *testing.T) {
+	src := t.TempDir()
+	e := openTest(t, src)
+	var all []Entry
+	for i := range uint64(6) {
+		all = append(all, Entry{Seq: 2 * (i + 1), Key: fmt.Sprintf("k%d", i%4), Value: []byte(fmt.Sprint(i)), Tombstone: i == 4})
+	}
+	for _, en := range all[:2] {
+		if err := e.ApplyUnsynced([]Entry{en}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seq, err := e.Sync(); err != nil || seq != 4 {
+		t.Fatalf("Sync = %d, %v, want 4", seq, err)
+	}
+	walFile := e.active.wal.path()
+	synced, err := os.Stat(walFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ApplyUnsynced(all[2:]); err != nil {
+		t.Fatal(err)
+	}
+	e.Close()
+	full, err := os.ReadFile(walFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for size := int(synced.Size()); size <= len(full); size++ {
+		dir := t.TempDir()
+		if err := os.CopyFS(dir, os.DirFS(src)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "wal", filepath.Base(walFile)), full[:size], 0644); err != nil {
+			t.Fatal(err)
+		}
+		e := openTest(t, dir)
+		left := e.LastSeq()
+		if left < 4 || e.Damaged() {
+			t.Fatalf("cut at %d: LastSeq = %d, damaged = %v", size, left, e.Damaged())
+		}
+		if err := e.ApplyUnsynced(all[left/2:]); err != nil {
+			t.Fatalf("cut at %d: %v", size, err)
+		}
+		for k, want := range map[string]string{"k0": "", "k1": "5", "k2": "2", "k3": "3"} {
+			got, err := e.Get(k)
+			if want == "" && !errors.Is(err, ErrKeyNotFound) || want != "" && string(got) != want {
+				t.Fatalf("cut at %d: %s = %q, %v, want %q", size, k, got, err, want)
+			}
+		}
+	}
+}
+
+// Starting a new WAL must sync the old one, or a crash could lose its end but keep
+// what came after it.
+func TestApplyUnsynced_RotationSyncs(t *testing.T) {
+	e := openTest(t, t.TempDir())
+	if err := e.ApplyUnsynced([]Entry{{Seq: 1, Key: "a"}}); err != nil {
+		t.Fatal(err)
+	}
+	old := e.active.wal
+	if !old.unsynced {
+		t.Fatal("setup: the entry was synced")
+	}
+	v, err := e.NewView()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	if old.unsynced {
+		t.Error("the old WAL was not synced")
+	}
+}
+
+// Losing the end of an older WAL is damage, because later entries are still there.
+func TestReplay_TornOlderWalIsDamage(t *testing.T) {
+	dir := t.TempDir()
+	e := openTest(t, dir)
+	mustPut(t, e, "a", "1")
+	mustPut(t, e, "b", "2")
+	old := e.active.wal.path()
+	if err := e.rotateLocked(); err != nil {
+		t.Fatal(err)
+	}
+	mustPut(t, e, "c", "3")
+	e.Close()
+	fi, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(old, fi.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	if !openTest(t, dir).Damaged() {
+		t.Error("Damaged() = false although an entry in the middle is gone")
 	}
 }

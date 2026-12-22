@@ -582,7 +582,7 @@ func (r *Raft) handleAppend(m Message) {
 		resp.Reject = true
 	case m.Index < r.commit:
 		resp.Index = r.commit // all of that is settled already
-	case r.log.matches(m.Index, m.LogTerm):
+	case m.Index == r.commit || r.log.matches(m.Index, m.LogTerm): // committed entries always match
 		for _, e := range m.Entries {
 			if e.Index <= r.commit && !r.log.matches(e.Index, e.Term) {
 				panic(fmt.Sprintf("raft: committed entry %d would change", e.Index))
