@@ -18,8 +18,13 @@ import (
 	"time"
 )
 
-// maxStartupWait is how long a node holds back its HTTP server for recovery.
-const maxStartupWait = 12 * time.Second
+const (
+	// maxStartupWait is how long a node holds back its HTTP server until its shards are
+	// ready.
+	maxStartupWait = 12 * time.Second
+	// maxHandOver is how long a node that stops tries to have others lead its shards.
+	maxHandOver = 2 * time.Second
+)
 
 func main() {
 	// Log one JSON object per line to standard output
@@ -73,20 +78,27 @@ func main() {
 
 	kvstore := kvstore.NewKVStore(storeCtrl, monCtrl, grpcSrv, config.Server.NodeId)
 
-	// Peers may need this node to recover, and this node may need them, so recovery
-	// starts once the gRPC server is up. Clients are let in when it is done, or
-	// after a while in any case: shards that are ready can then be used already.
+	// The nodes of a shard need each other's gRPC servers to elect a leader, so shards
+	// start once this node's is up. Clients are let in when all shards are ready, or
+	// after a while in any case: those that are ready can then be used already.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	recoverShards := func() {
+	joinShards := func() {
 		coord.Start()
 		ctx, cancel := context.WithTimeout(ctx, maxStartupWait)
 		defer cancel()
 		if err := coord.WaitReady(ctx); err != nil {
-			slog.Warn("serving clients before recovery is complete", "error", err)
+			slog.Warn("serving clients before all shards are ready", "error", err)
 		}
 	}
-	err = kvstore.Start(ctx, config.Server.HttpPort, config.Server.GrpcPort, recoverShards)
+	handOver := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), maxHandOver)
+		defer cancel()
+		if err := coord.HandOver(ctx); err != nil {
+			slog.Warn("stopping while still leading a shard", "error", err)
+		}
+	}
+	err = kvstore.Start(ctx, config.Server.HttpPort, config.Server.GrpcPort, joinShards, handOver)
 	if err != nil {
 		fatal("Server failed", err)
 	}

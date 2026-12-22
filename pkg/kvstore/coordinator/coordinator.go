@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"kvstore/pkg/kvstore/raft"
@@ -183,6 +184,17 @@ func (c *Coordinator) Start() {
 	for _, s := range c.shards {
 		s.Start()
 	}
+}
+
+// HandOver makes other nodes lead the shards that this one leads. Call it before Close.
+func (c *Coordinator) HandOver(ctx context.Context) error {
+	errs := make([]error, len(c.shards))
+	var wg sync.WaitGroup
+	for i, s := range c.shards {
+		wg.Go(func() { errs[i] = s.HandOver(ctx) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // WaitReady waits until every local shard serves requests, or until ctx ends.

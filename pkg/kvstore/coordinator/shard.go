@@ -103,6 +103,28 @@ func NewShard(cfg ShardConfig) (*Shard, error) {
 // Start joins the shard's group. This node's gRPC server must already be running.
 func (s *Shard) Start() { s.group.start() }
 
+// HandOver makes another node lead the shard if this one does, so that a planned stop
+// does not cost the clients an election. It returns once that is done, or ctx ends.
+func (s *Shard) HandOver(ctx context.Context) error {
+	for {
+		leader, changed := s.currentLeader()
+		if leader != s.nodeID || len(s.peers) == 0 {
+			return nil
+		}
+		s.group.call(func() {
+			if !s.group.raft.Transferring() {
+				s.group.raft.TransferAny()
+			}
+		})
+		select {
+		case <-changed:
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return fmt.Errorf("shard %s: no other node took over: %w", s.id, ctx.Err())
+		}
+	}
+}
+
 // Close leaves the group and closes the engine. The shard must not be used
 // afterwards.
 func (s *Shard) Close() {

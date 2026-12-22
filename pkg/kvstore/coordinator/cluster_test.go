@@ -144,8 +144,8 @@ func (c *cluster) start(ids ...string) {
 	}
 }
 
-// form starts all nodes and waits until each of them is a full member. From then on
-// the shard survives the loss of a minority.
+// form starts all nodes and waits until each of them is a full member and n0 leads.
+// From then on the shard survives the loss of a minority.
 func (c *cluster) form() {
 	c.t.Helper()
 	c.start(c.ids...)
@@ -154,6 +154,15 @@ func (c *cluster) form() {
 			c.t.Fatal(err)
 		}
 	}
+	// Another node can win the first election if n0 is slow to start, but not for long.
+	waitFor(c.t, "n0 to lead", func() bool {
+		for _, id := range c.ids {
+			if c.node(id).Status()[0].Leader != "n0" {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 func (c *cluster) stop(ids ...string) {
@@ -264,9 +273,6 @@ func (c *cluster) has(key, value string) {
 func TestCluster_WritesReachAllNodes(t *testing.T) {
 	c := newCluster(t, 3)
 	c.start(c.ids...)
-	if l := c.leader(c.ids...); l != "n0" {
-		t.Errorf("%s leads, want the preferred node", l)
-	}
 	for _, id := range c.ids {
 		c.put(id, "via-"+id, id)
 	}
@@ -278,10 +284,13 @@ func TestCluster_WritesReachAllNodes(t *testing.T) {
 	}
 	c.converge()
 	c.has("via-n1", "n1")
-	st := c.node("n0").Status()[0]
-	if !st.IsLeader || !st.Ready || st.LeaderChanges != 1 || st.Pending["n1"] != 0 || len(st.Pending) != 2 {
+	if st := c.node("n0").Status()[0]; !st.IsLeader || !st.Ready || st.LeaderChanges == 0 || len(st.Pending) != 2 {
 		t.Errorf("status of the leader: %+v", st)
 	}
+	waitFor(t, "both followers to confirm everything", func() bool {
+		p := c.node("n0").Status()[0].Pending
+		return p["n1"] == 0 && p["n2"] == 0
+	})
 }
 
 func TestCluster_LeaderFails(t *testing.T) {
@@ -301,6 +310,56 @@ func TestCluster_LeaderFails(t *testing.T) {
 	c.has("during", "2")
 	waitFor(t, "the preferred node to lead again", func() bool { return c.leader(c.ids...) == "n0" })
 	c.put("n2", "after", "3")
+}
+
+// A planned stop must move the leadership without an election timeout, which is at least
+// 200 ms here.
+func TestCluster_HandOver(t *testing.T) {
+	c := newCluster(t, 3)
+	c.form()
+	stop := make(chan struct{})
+	slowest := make(chan time.Duration)
+	go func() {
+		var worst time.Duration
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				slowest <- worst
+				return
+			default:
+			}
+			start := time.Now()
+			if err := c.node("n1").Put(context.Background(), "k", []byte(fmt.Sprint(i))); err != nil {
+				t.Errorf("write %d during the hand-over: %v", i, err)
+			}
+			worst = max(worst, time.Since(start))
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := c.node("n0").HandOver(timeout(t, 2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if l := c.leader("n1", "n2"); l == "n0" {
+		t.Error("n0 still leads")
+	}
+	time.Sleep(100 * time.Millisecond)
+	close(stop)
+	if d := <-slowest; d > 190*time.Millisecond {
+		t.Errorf("a write took %v", d)
+	}
+
+	// Without anyone to take over, it must give up in time.
+	l := c.leader(c.ids...)
+	for _, id := range c.ids {
+		if id != l {
+			c.stop(id)
+		}
+	}
+	start := time.Now()
+	_ = c.node(l).HandOver(timeout(t, 300*time.Millisecond))
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("HandOver without other nodes took %v", d)
+	}
 }
 
 // An isolated leader must stop taking writes. What it took but never confirmed is gone

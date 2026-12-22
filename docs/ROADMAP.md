@@ -68,7 +68,7 @@ of the shard's nodes has it.
 ## 11. Shards on Raft — `feature/11-raft-shards`
 - [x] 11.1 Raft messages travel over gRPC
 - [x] 11.2 Each shard runs a Raft group, which replaces the replication queue and recovery
-- [ ] 11.3 Leadership moves before a shutdown and returns to the preferred node
+- [x] 11.3 Leadership moves before a shutdown and returns to the preferred node
 - [ ] 11.4 Integration tests for failover; metrics, READMEs and manifests match
 
 ## Not planned here
