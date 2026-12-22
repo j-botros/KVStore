@@ -55,7 +55,23 @@ Bug numbers (B-n) match the tags in the test suites.
 - [x] 8.1 Shutdown no longer cuts off requests on open connections
 - [x] 8.2 Bloom filters spare lookups of absent keys the disk read
 
+## 9. Raft core — `feature/9-raft-core`
+Raft is written from scratch in `pkg/kvstore/raft`. A write is confirmed once a majority
+of the shard's nodes has it.
+- [x] 9.1 Consensus state machine: elections, log replication, snapshots, leadership transfer
+- [x] 9.2 Simulator that checks Raft's guarantees under random failures
+
+## 10. Raft storage — `feature/10-raft-storage`
+- [ ] 10.1 Durable Raft log in segment files
+- [ ] 10.2 The engine can apply entries without its own sync, because the Raft log has them
+
+## 11. Shards on Raft — `feature/11-raft-shards`
+- [ ] 11.1 Raft messages travel over gRPC
+- [ ] 11.2 Each shard runs a Raft group, which replaces the replication queue and recovery
+- [ ] 11.3 Leadership moves before a shutdown and returns to the preferred node
+- [ ] 11.4 Integration tests for failover; metrics, READMEs and manifests match
+
 ## Not planned here
-- Automatic leader election (listed as future work in the design)
+- Adding or removing nodes of a running cluster
 - Authentication and TLS between nodes
 - Idempotency keys for client writes
