@@ -3,6 +3,7 @@ package storageengine
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 )
 
 // Entry is one write in an engine's log.
@@ -31,7 +32,22 @@ func (e *StorageEngine) LastSeq() uint64 {
 // Errors:
 //   - ErrBadSeq: Thrown if the sequence numbers do not increase.
 //   - Throws errors if writing to the WAL fails.
-func (e *StorageEngine) Apply(entries []Entry) error {
+func (e *StorageEngine) Apply(entries []Entry) error { return e.apply(entries, true) }
+
+// ApplyUnsynced is Apply without waiting for the disk. A crash can undo the latest
+// entries, but only from some point on, so LastSeq then tells which are gone. It is
+// for callers that can apply those again. See Sync.
+func (e *StorageEngine) ApplyUnsynced(entries []Entry) error { return e.apply(entries, false) }
+
+// Sync makes everything applied so far durable and returns the last sequence number
+// that covers.
+func (e *StorageEngine) Sync() (uint64, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.nextSeq - 1, e.active.wal.sync() // older WALs were synced by rotateLocked
+}
+
+func (e *StorageEngine) apply(entries []Entry, sync bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
@@ -45,7 +61,7 @@ func (e *StorageEngine) Apply(entries []Entry) error {
 		}
 		last = en.Seq
 	}
-	if err := e.active.wal.writeEntries(entries); err != nil {
+	if err := e.active.wal.writeEntries(entries, sync); err != nil {
 		return err
 	}
 	for _, en := range entries {
@@ -77,7 +93,10 @@ func (e *StorageEngine) insertLocked(en Entry) {
 // its capacity. Callers hold e.mu.
 func (e *StorageEngine) flushIfFullLocked() {
 	if e.active.memtable.sizeBytes >= e.memCapacity {
-		e.rotateLocked()
+		if err := e.rotateLocked(); err != nil {
+			slog.Error("cannot start a new memtable; keeping the full one", "dir", e.dir, "error", err)
+			return
+		}
 		e.background(func() { _ = e.flushImmutables() })
 	}
 }

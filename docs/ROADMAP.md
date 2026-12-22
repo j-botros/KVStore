@@ -63,7 +63,7 @@ of the shard's nodes has it.
 
 ## 10. Raft storage — `feature/10-raft-storage`
 - [x] 10.1 Durable Raft log in segment files
-- [ ] 10.2 The engine can apply entries without its own sync, because the Raft log has them
+- [x] 10.2 The engine can apply entries without its own sync, because the Raft log has them
 
 ## 11. Shards on Raft — `feature/11-raft-shards`
 - [ ] 11.1 Raft messages travel over gRPC

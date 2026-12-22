@@ -32,7 +32,10 @@ func (e *StorageEngine) NewView() (*View, error) {
 	// the lock.
 	rotated := e.active.memtable.numKeys > 0
 	if rotated {
-		e.rotateLocked()
+		if err := e.rotateLocked(); err != nil {
+			e.mu.Unlock()
+			return nil, err
+		}
 	}
 	v, err := e.viewLocked()
 	e.mu.Unlock()

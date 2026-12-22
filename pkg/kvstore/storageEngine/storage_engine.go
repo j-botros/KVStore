@@ -204,6 +204,13 @@ func rebuildEngine(dir string, memCapacity uint64, sstCapacity uint64, l0Capacit
 		if err != nil {
 			return nil, fmt.Errorf("rebuildEngine: replayWal(%d): %w", logNum, err)
 		}
+		if newest := logNum == logNums[len(logNums)-1]; ml.wal.torn && !newest {
+			// Entries after the lost ones survived, so this was no unfinished write.
+			path := ml.wal.path()
+			if err := os.Rename(path+tornSuffix, path+corruptSuffix); err != nil {
+				return nil, fmt.Errorf("rebuildEngine: %w", err)
+			}
+		}
 		if ml.memtable.numKeys == 0 && logNum != logNums[len(logNums)-1] {
 			// Already flushed; the crash came just before the WAL was deleted.
 			_ = os.Remove(ml.wal.path())
@@ -370,7 +377,7 @@ func (e *StorageEngine) Put(key string, value []byte) error {
 	defer e.mu.Unlock()
 
 	en := Entry{Seq: e.nextSeq, Key: key, Value: value}
-	if err := e.active.wal.writeEntries([]Entry{en}); err != nil {
+	if err := e.active.wal.writeEntries([]Entry{en}, true); err != nil {
 		return err
 	}
 	e.nextSeq++
@@ -400,7 +407,7 @@ func (e *StorageEngine) Delete(key string) error {
 	}
 
 	en := Entry{Seq: e.nextSeq, Key: key, Tombstone: true}
-	if err := e.active.wal.writeEntries([]Entry{en}); err != nil {
+	if err := e.active.wal.writeEntries([]Entry{en}, true); err != nil {
 		return err
 	}
 	e.nextSeq++
@@ -470,10 +477,17 @@ func (e *StorageEngine) Close() {
 }
 
 // rotateLocked freezes the active memlog and starts a new one. Callers hold e.mu.
-func (e *StorageEngine) rotateLocked() {
+//
+// It syncs the old WAL first. Otherwise a crash could lose its end but keep the
+// next one, which would leave a gap in the middle of the log.
+func (e *StorageEngine) rotateLocked() error {
+	if err := e.active.wal.sync(); err != nil {
+		return err
+	}
 	e.immutables = append(e.immutables, e.active)
 	e.active = newMemlog(e.dir, e.nextFileNumber, e.crcTable)
 	e.nextFileNumber++
+	return nil
 }
 
 // flush writes all in-memory data to SSTables. An empty memtable is a no-op.
@@ -489,7 +503,10 @@ func (e *StorageEngine) rotateLocked() {
 func (e *StorageEngine) flush() error {
 	e.mu.Lock()
 	if e.active.memtable.numKeys > 0 {
-		e.rotateLocked()
+		if err := e.rotateLocked(); err != nil {
+			e.mu.Unlock()
+			return err
+		}
 	}
 	e.mu.Unlock()
 	return e.flushImmutables()
