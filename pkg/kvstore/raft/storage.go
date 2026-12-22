@@ -326,6 +326,18 @@ func (s *Storage) Frees(index uint64) bool {
 	return len(s.segments) > 1 && s.segments[0].last <= index
 }
 
+// Prefix returns the last entry of the oldest segments that together hold about n
+// bytes, but no more than that.
+func (s *Storage) Prefix(n int64) (index uint64) {
+	for _, seg := range s.segments {
+		if n -= seg.size; n < 0 {
+			break
+		}
+		index = max(index, seg.last)
+	}
+	return index
+}
+
 // Bytes returns the size of the log on disk.
 func (s *Storage) Bytes() (n int64) {
 	for _, seg := range s.segments {

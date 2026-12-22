@@ -117,7 +117,7 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 		if node.Id == self {
 			continue
 		}
-		peer, err := grpcInterface.NewNodeClientAdapter(self, node.GrpcAddr)
+		peer, err := grpcInterface.NewNodeClientAdapter(node.GrpcAddr)
 		if err != nil {
 			return nil, fmt.Errorf("Failed to connect to node %s at %s: %w", node.Id, node.GrpcAddr, err)
 		}
@@ -137,26 +137,27 @@ func buildCoordinator(cfg config) (*coordinator.Coordinator, error) {
 			return nil, fmt.Errorf("Failed to open storage engine for shard %s: %w", s.Id, err)
 		}
 
-		sc := coordinator.ShardConfig{
-			ID:       s.Id,
-			MinKey:   s.StartKey,
-			MaxKey:   s.EndKey,
-			IsLeader: s.isLeader,
-			LeaderID: s.Leader,
-			Engine:   engine,
-		}
-		role := "follower"
-		if s.isLeader {
-			role = "leader"
-			for _, id := range s.Followers {
-				sc.Followers = append(sc.Followers, peers[id].ForShard(s.Id))
-				sc.FollowerIDs = append(sc.FollowerIDs, id)
+		peerClients := map[string]coordinator.NodeClient{}
+		for _, id := range append([]string{s.Leader}, s.Followers...) {
+			if id != self {
+				peerClients[id] = peers[id].ForShard(s.Id)
 			}
-		} else {
-			sc.LeaderClient = peers[s.Leader].ForShard(s.Id)
 		}
-		shards = append(shards, coordinator.NewShard(sc))
-		slog.Info("opened shard", "shard", s.Id, "start_key", s.StartKey, "end_key", s.EndKey, "role", role)
+		shard, err := coordinator.NewShard(coordinator.ShardConfig{
+			ID:        s.Id,
+			MinKey:    s.StartKey,
+			MaxKey:    s.EndKey,
+			NodeID:    self,
+			Peers:     peerClients,
+			Preferred: s.Leader,
+			Engine:    engine,
+			RaftDir:   filepath.Join(cfg.Server.DataDir, s.Id, "raft"),
+		})
+		if err != nil {
+			return nil, fmt.Errorf("Failed to open the Raft log: %w", err)
+		}
+		shards = append(shards, shard)
+		slog.Info("opened shard", "shard", s.Id, "start_key", s.StartKey, "end_key", s.EndKey, "preferred_leader", s.Leader)
 	}
 
 	var remote []coordinator.ShardNodeConfig

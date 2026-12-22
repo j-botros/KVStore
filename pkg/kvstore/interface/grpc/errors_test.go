@@ -3,66 +3,84 @@ package grpc
 import (
 	"context"
 	"errors"
-	"sync/atomic"
+	"net"
 	"testing"
+	"time"
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	ggrpc "google.golang.org/grpc"
 )
 
 // Errors must mean the same on both sides of a forwarded request.
 func TestGRPC_ErrorsKeepTheirMeaning(t *testing.T) {
+	all := []error{coordinator.ErrNotFound, coordinator.ErrNotLeader, coordinator.ErrTooLarge, coordinator.ErrBusy,
+		coordinator.ErrUncertain, coordinator.ErrUnavailable, coordinator.ErrUnreachable, context.DeadlineExceeded}
 	for _, tc := range []struct {
-		sent, want error
-		code       codes.Code
+		sent, want error // want is the only one of the errors above that must match; nil if none
 	}{
-		{coordinator.ErrNotFound, coordinator.ErrNotFound, codes.NotFound},
-		{coordinator.ErrReadOnly, coordinator.ErrReadOnly, codes.FailedPrecondition},
-		{coordinator.ErrTooLarge, coordinator.ErrTooLarge, codes.InvalidArgument},
-		{coordinator.ErrRecovering, coordinator.ErrUnavailable, codes.Unavailable},
-		{context.DeadlineExceeded, context.DeadlineExceeded, codes.DeadlineExceeded},
-		{errors.New("boom"), nil, codes.Internal},
+		{coordinator.ErrNotFound, coordinator.ErrNotFound},
+		{coordinator.ErrNotLeader, coordinator.ErrNotLeader},
+		{coordinator.ErrTooLarge, coordinator.ErrTooLarge},
+		{coordinator.ErrBusy, coordinator.ErrBusy},
+		{coordinator.ErrUncertain, coordinator.ErrUncertain},
+		{context.DeadlineExceeded, context.DeadlineExceeded},
+		{errors.New("boom"), nil},
 	} {
-		leader := &fakeNode{
-			put:    func(context.Context, string, []byte) error { return tc.sent },
-			delete: func(context.Context, string) error { return tc.sent },
-		}
-		a, _, _, _ := newNode(t, nodeOpts{leaderClient: leader})
+		a := serveStub(t, &stubServer{write: func(context.Context) error { return toStatus(tc.sent) }})
 		for op, err := range map[string]error{
 			"put":    a.ForwardPut(ctxT(t), "k", nil),
 			"delete": a.ForwardDelete(ctxT(t), "k"),
 		} {
-			if (tc.want != nil && !errors.Is(err, tc.want)) || status.Code(err) != tc.code {
-				t.Errorf("%s: %v arrived as %v (code %v), want %v (code %v)", op, tc.sent, err, status.Code(err), tc.want, tc.code)
+			if err == nil {
+				t.Errorf("%s: %v was lost", op, tc.sent)
+			}
+			for _, e := range all {
+				if errors.Is(err, e) != (e == tc.want) {
+					t.Errorf("%s: %v arrived as %v", op, tc.sent, err)
+				}
 			}
 		}
 	}
-}
 
-// Two nodes that each think the other leads must not bounce a request forever.
-func TestGRPC_ForwardingLoopEnds(t *testing.T) {
-	toB := &lateNode{}
-	a, _, _, _ := newNode(t, nodeOpts{leaderClient: toB})
-	b, _, _, _ := newNode(t, nodeOpts{leaderClient: a})
-	toB.NodeClient = b
-	err := a.ForwardPut(ctxT(t), "k", []byte("v"))
-	if status.Code(err) != codes.Internal && status.Code(err) != codes.Aborted {
-		t.Errorf("err = %v, want the loop to be reported, not a timeout", err)
-	}
-	if n := toB.puts.Load(); n > maxHops {
-		t.Errorf("the request went round %d times", n)
+	a := serveStub(t, &stubServer{get: func(context.Context, string) (*ForwardGetResponse, error) {
+		return nil, toStatus(coordinator.ErrRecovering)
+	}})
+	if _, _, err := a.ForwardGet(ctxT(t), "k"); !errors.Is(err, coordinator.ErrUnavailable) {
+		t.Errorf("get: ErrRecovering arrived as %v, want ErrUnavailable", err)
 	}
 }
 
-// lateNode is a peer whose target is set later, so two nodes can be each other's.
-type lateNode struct {
-	coordinator.NodeClient
-	puts atomic.Int32
-}
-
-func (n *lateNode) ForwardPut(ctx context.Context, key string, value []byte) error {
-	n.puts.Add(1)
-	return n.NodeClient.ForwardPut(ctx, key, value)
+// A write to a node that is down was certainly not done. If the connection breaks while
+// the node works on it, that is not known.
+func TestGRPC_WriteErrorsTellWhatHappened(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := ggrpc.NewServer(ServerOptions()...)
+	arrived := make(chan struct{})
+	RegisterKVStoreServer(s, &stubServer{write: func(ctx context.Context) error {
+		close(arrived)
+		<-ctx.Done()
+		return ctx.Err()
+	}})
+	go s.Serve(lis)
+	defer s.Stop()
+	a, err := NewNodeClientAdapter(lis.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-arrived
+		s.Stop()
+	}()
+	if err := a.ForwardPut(ctxT(t), "k", nil); !errors.Is(err, coordinator.ErrUncertain) {
+		t.Errorf("connection broke during the write: %v, want ErrUncertain", err)
+	}
+	for start := time.Now(); time.Since(start) < time.Second; time.Sleep(20 * time.Millisecond) {
+		if err := a.ForwardPut(ctxT(t), "k", nil); !errors.Is(err, coordinator.ErrUnreachable) {
+			t.Fatalf("node is down: %v, want ErrUnreachable", err)
+		}
+	}
 }

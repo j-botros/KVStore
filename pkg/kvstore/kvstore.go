@@ -50,7 +50,7 @@ func (kvstore *KVStore) Start(ctx context.Context, httpPort int, grpcPort int, b
 	}
 
 	grpcServer := grpc.NewServer(grpcInterface.ServerOptions()...)
-	grpcInterface.RegisterKVStoreServer(grpcServer, kvstore.grpcServer)
+	kvstore.grpcServer.Register(grpcServer)
 
 	failed := make(chan error, 2)
 	go func() {

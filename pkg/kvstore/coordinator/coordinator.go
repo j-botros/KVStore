@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
+	"kvstore/pkg/kvstore/raft"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
 
@@ -21,6 +21,21 @@ type Coordinator struct {
 // router covers the shards it does not.
 func NewCoordinator(router *ShardRouter, shards ...*Shard) *Coordinator {
 	return &Coordinator{router: router, shards: shards}
+}
+
+// NodeClient talks to another node. The transport layer implements it, so this
+// package does not depend on it.
+type NodeClient interface {
+	// The Forward methods have the node serve a request itself. It does not pass the
+	// request on. ForwardPut and ForwardDelete return ErrNotLeader or ErrUnreachable if
+	// the write was certainly not done, and ErrUncertain if that is not known.
+	ForwardGet(ctx context.Context, key string) (value []byte, found bool, err error)
+	ForwardPut(ctx context.Context, key string, value []byte) error
+	ForwardDelete(ctx context.Context, key string) error
+
+	// These act on the shard the client is bound to.
+	SendRaft(ctx context.Context, ms []raft.Message) error
+	FetchSnapshot(ctx context.Context, onChunk func(SnapshotChunk) error) error
 }
 
 // shardFor returns the local shard that owns key, or nil if it is remote.
@@ -43,13 +58,26 @@ func (c *Coordinator) Shard(id string) (*Shard, error) {
 	return nil, fmt.Errorf("%w: %q", ErrUnknownShard, id)
 }
 
-// Get reads a value by key, locally when this node replicates the key's shard
-// (leader or follower) and otherwise from a node of the owning shard.
+// ReceiveRaft takes Raft messages for one of this node's shards.
+func (c *Coordinator) ReceiveRaft(ctx context.Context, shardID string, ms []raft.Message) error {
+	s, err := c.Shard(shardID)
+	if err != nil {
+		return err
+	}
+	return s.ReceiveRaft(ctx, ms)
+}
+
+/* ====================================================================================
+	READS
+==================================================================================== */
+
+// Get reads a value by key, from this node's copy if it has a recent one, and
+// otherwise from another node of the key's shard.
 func (c *Coordinator) Get(ctx context.Context, key string) ([]byte, error) {
 	if s := c.shardFor(key); s != nil {
 		value, err := s.Get(key)
-		if errors.Is(err, ErrRecovering) && s.leaderClient != nil {
-			return readRemote(ctx, []NodeClient{s.leaderClient}, key)
+		if errors.Is(err, ErrRecovering) && len(s.peers) > 0 {
+			return readRemote(ctx, s.readers(), key)
 		}
 		return value, err
 	}
@@ -59,6 +87,14 @@ func (c *Coordinator) Get(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	return readRemote(ctx, nodes, key)
+}
+
+// GetHere reads a key for another node, from this node's copy only.
+func (c *Coordinator) GetHere(key string) ([]byte, error) {
+	if s := c.shardFor(key); s != nil {
+		return s.Get(key)
+	}
+	return nil, fmt.Errorf("%w of key %q", ErrUnknownShard, key)
 }
 
 // readRemote reads a key from the first node that answers. Each attempt gets an
@@ -91,35 +127,58 @@ func readFromNode(ctx context.Context, node NodeClient, key string, attemptsLeft
 	return node.ForwardGet(ctx, key)
 }
 
-// Put writes a key-value pair through the leader of the key's shard.
+/* ====================================================================================
+	WRITES
+==================================================================================== */
+
+// Put writes a key-value pair. It returns once a majority of the shard's nodes has it.
 func (c *Coordinator) Put(ctx context.Context, key string, value []byte) error {
 	if len(key)+len(value) > MaxEntryBytes {
 		return ErrTooLarge
 	}
-	if s := c.shardFor(key); s != nil {
-		return s.Put(ctx, key, value)
-	}
-	leader, err := c.router.RouteWrite(key)
-	if err != nil {
-		return err
-	}
-	return leader.ForwardPut(ctx, key, value)
+	return c.write(ctx, write{opPut, key, value})
 }
 
-// Delete removes a key through the leader of the key's shard.
+// Delete removes a key. It returns ErrNotFound if the key does not exist.
 func (c *Coordinator) Delete(ctx context.Context, key string) error {
-	if s := c.shardFor(key); s != nil {
-		return s.Delete(ctx, key)
-	}
-	leader, err := c.router.RouteWrite(key)
-	if err != nil {
-		return err
-	}
-	return leader.ForwardDelete(ctx, key)
+	return c.write(ctx, write{op: opDelete, key: key})
 }
 
-// Start recovers every local shard in the background and keeps followers up to
-// date. This node's gRPC server must already be running.
+func (c *Coordinator) write(ctx context.Context, w write) error {
+	if s := c.shardFor(w.key); s != nil {
+		return s.write(ctx, w)
+	}
+	return retryWrite(ctx, func() (error, <-chan struct{}) {
+		return c.router.write(ctx, w), nil
+	})
+}
+
+// PutHere and DeleteHere carry out a write for another node. They return
+// ErrNotLeader if this node does not lead the key's shard.
+func (c *Coordinator) PutHere(ctx context.Context, key string, value []byte) error {
+	if len(key)+len(value) > MaxEntryBytes {
+		return ErrTooLarge
+	}
+	return c.writeHere(ctx, write{opPut, key, value})
+}
+
+func (c *Coordinator) DeleteHere(ctx context.Context, key string) error {
+	return c.writeHere(ctx, write{op: opDelete, key: key})
+}
+
+func (c *Coordinator) writeHere(ctx context.Context, w write) error {
+	if s := c.shardFor(w.key); s != nil {
+		return s.writeHere(ctx, w)
+	}
+	return fmt.Errorf("%w of key %q", ErrUnknownShard, w.key)
+}
+
+/* ====================================================================================
+	LIFECYCLE AND STATUS
+==================================================================================== */
+
+// Start joins the groups of all local shards. This node's gRPC server must already be
+// running.
 func (c *Coordinator) Start() {
 	for _, s := range c.shards {
 		s.Start()
@@ -147,22 +206,13 @@ func (c *Coordinator) Close() {
 	}
 }
 
-// RecoverIfNeeded recovers every local shard from its peers, in parallel. One
-// shard failing does not stop the others; all failures are returned together.
-func (c *Coordinator) RecoverIfNeeded(ctx context.Context) error {
-	errs := make([]error, len(c.shards))
-	var wg sync.WaitGroup
-	for i, s := range c.shards {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := s.RecoverIfNeeded(ctx); err != nil {
-				errs[i] = fmt.Errorf("shard %s: %w", s.id, err)
-			}
-		}()
+// Status describes every shard on this node.
+func (c *Coordinator) Status() []ShardStatus {
+	var out []ShardStatus
+	for _, s := range c.shards {
+		out = append(out, s.Status())
 	}
-	wg.Wait()
-	return errors.Join(errs...)
+	return out
 }
 
 // Stats returns the storage metrics of every local shard added together.
@@ -180,18 +230,4 @@ func (c *Coordinator) Stats() storageengine.StorageEngineStats {
 		total.FlushRunsTotal += st.FlushRunsTotal
 	}
 	return total
-}
-
-// NodeClient abstracts communication with a remote KVStore node.
-// The concrete implementation lives in interface/grpc to avoid an import cycle.
-type NodeClient interface {
-	ForwardGet(ctx context.Context, key string) ([]byte, bool, error)
-	ForwardPut(ctx context.Context, key string, value []byte) error
-	ForwardDelete(ctx context.Context, key string) error
-	ReplicateEntry(ctx context.Context, entry LogEntry) error
-
-	// Position returns how far the peer's copy of the shard has got.
-	Position(ctx context.Context) (Position, error)
-	// Replay asks the peer for what is missing from a copy at position from.
-	Replay(ctx context.Context, from Position, onChunk func(ReplayChunk) error) error
 }

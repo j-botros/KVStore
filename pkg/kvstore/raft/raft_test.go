@@ -353,6 +353,39 @@ func TestBlankNodeJoinsOnlyWithAllEntries(t *testing.T) {
 	}
 }
 
+// A node that restarts is not caught up just because it has all it once had.
+func TestCaughtUp_KnowsWhatIsMissing(t *testing.T) {
+	g := newGroup(t, joined, joined, joined)
+	g.elect("a")
+	i := g.propose("a", "x")
+	g.down["c"] = true
+	g.propose("a", "y")
+	old := g.nodes["c"]
+	c := New(Config{ID: "c", Members: g.ids, ElectionTicks: 10, Rand: old.cfg.Rand, State: g.saved["c"],
+		Entries: slices.Clone(old.log.entries), Applied: i})
+	g.nodes["c"] = c
+	if c.CaughtUp() {
+		t.Error("caught up without having heard from a leader")
+	}
+	a := g.nodes["a"]
+	a.Tick()
+	rd := a.Ready()
+	a.Advance(rd)
+	for _, m := range rd.Messages {
+		if m.To == "c" && m.Type == MsgHeartbeat {
+			c.Step(m)
+		}
+	}
+	if c.CaughtUp() || c.Lag() != 1 {
+		t.Errorf("after a heartbeat: caught up = %v, lag = %d, want one missing entry", c.CaughtUp(), c.Lag())
+	}
+	g.down["c"] = false
+	g.tick("a", 3)
+	if !c.CaughtUp() || c.Lag() != 0 {
+		t.Errorf("after replication: caught up = %v, lag = %d", c.CaughtUp(), c.Lag())
+	}
+}
+
 func TestTransfer(t *testing.T) {
 	g := newGroup(t, joined, joined, joined)
 	g.elect("a")

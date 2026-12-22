@@ -19,7 +19,7 @@ type StatsSource interface {
 // ReplicationSource reports the replication state of a node's shards. A
 // StatsSource that implements it gets replication metrics as well.
 type ReplicationSource interface {
-	ReplicationStatus() []coordinator.ShardStatus
+	Status() []coordinator.ShardStatus
 }
 
 // replicationCollector reads the replication state on every scrape.
@@ -44,7 +44,7 @@ func (c replicationCollector) Collect(ch chan<- prometheus.Metric) {
 	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
 		ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...)
 	}
-	for _, s := range c.source.ReplicationStatus() {
+	for _, s := range c.source.Status() {
 		ready := 0.0
 		if s.Ready {
 			ready = 1
@@ -175,7 +175,7 @@ func (mc *MonitoringController) RegisterRoutes(mux *http.ServeMux) {
 	// Ready: every shard on this node serves requests.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if rs, ok := mc.source.(ReplicationSource); ok {
-			for _, s := range rs.ReplicationStatus() {
+			for _, s := range rs.Status() {
 				if !s.Ready {
 					http.Error(w, "shard "+s.ShardID+" is recovering", http.StatusServiceUnavailable)
 					return

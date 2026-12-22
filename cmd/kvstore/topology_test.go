@@ -158,18 +158,17 @@ func TestResolveTopology_DisjointShards(t *testing.T) {
 	tests := []struct {
 		node          string
 		local, remote string
-		isLeader      bool
 	}{
-		{"a", "s1", "s2", true},
-		{"b", "s1", "s2", false},
-		{"c", "s2", "s1", true},
-		{"d", "s2", "s1", false},
+		{"a", "s1", "s2"},
+		{"b", "s1", "s2"},
+		{"c", "s2", "s1"},
+		{"d", "s2", "s1"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.node, func(t *testing.T) {
 			topo := resolveTopology(cfg, tc.node)
-			if len(topo.local) != 1 || topo.local[0].Id != tc.local || topo.local[0].isLeader != tc.isLeader {
-				t.Errorf("local = %+v, want only %s with isLeader=%v", topo.local, tc.local, tc.isLeader)
+			if len(topo.local) != 1 || topo.local[0].Id != tc.local {
+				t.Errorf("local = %+v, want only %s", topo.local, tc.local)
 			}
 			if len(topo.remote) != 1 || topo.remote[0].Id != tc.remote {
 				t.Errorf("remote = %+v, want only %s", topo.remote, tc.remote)
@@ -178,24 +177,18 @@ func TestResolveTopology_DisjointShards(t *testing.T) {
 	}
 }
 
-// Every node of the repo layout replicates every shard, and leads exactly the
-// shard the config says it leads.
+// Every node of the repo layout replicates every shard.
 func TestResolveTopology_RepoLayout(t *testing.T) {
 	cfg := repoClusterConfig()
 	for _, node := range cfg.Cluster.Nodes {
 		t.Run(node.Id, func(t *testing.T) {
 			topo := resolveTopology(cfg, node.Id)
-			got := shardIDs(topo.local, func(s localShard) string { return s.Id })
+			got := shardIDs(topo.local, func(s shardConfig) string { return s.Id })
 			if want := []string{"shard-1", "shard-2", "shard-3"}; !slices.Equal(got, want) {
 				t.Errorf("BUG B-6 (node does not hold every shard it belongs to): local = %v, want %v", got, want)
 			}
 			if len(topo.remote) != 0 {
 				t.Errorf("remote = %+v, want none", topo.remote)
-			}
-			for _, s := range topo.local {
-				if want := s.Leader == node.Id; s.isLeader != want {
-					t.Errorf("BUG B-6 (wrong role): %s isLeader = %v, want %v", s.Id, s.isLeader, want)
-				}
 			}
 		})
 	}

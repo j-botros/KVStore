@@ -10,12 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	coordinator "kvstore/pkg/kvstore/coordinator"
+	"kvstore/pkg/kvstore/raft"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,36 +29,27 @@ import (
 ==================================================================================== */
 
 // MonitoringController registers metrics with the global Prometheus registry,
-// so it is built exactly once. Its engine lives in metricsDir; the engine uses
-// relative paths, so metrics tests chdir there (useMetricsEngine).
+// so it is built exactly once, over a node whose data is in metricsDir.
 var (
-	metricsDir    string
-	metricsEngine *storageengine.StorageEngine
-	metricsCtrl   *MonitoringController
+	metricsDir  string
+	metricsNode *coordinator.Coordinator
+	metricsCtrl *MonitoringController
 )
 
 func TestMain(m *testing.M) {
-	orig, err := os.Getwd()
-	if err != nil {
-		log.Fatal(err)
-	}
+	var err error
 	metricsDir, err = os.MkdirTemp("", "kvstore-http-metrics-")
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.Chdir(metricsDir); err != nil {
-		log.Fatal(err)
-	}
-	metricsEngine, err = storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
+	metricsNode, err = runShard(metricsDir, "", nil)
 	if err != nil {
 		log.Fatal(err)
 	}
-	metricsCtrl = NewMonitoringController(metricsEngine)
-	if err := os.Chdir(orig); err != nil {
-		log.Fatal(err)
-	}
+	metricsCtrl = NewMonitoringController(metricsNode)
 
 	code := m.Run()
+	metricsNode.Close()
 	os.RemoveAll(metricsDir)
 	os.Exit(code)
 }
@@ -64,18 +57,6 @@ func TestMain(m *testing.M) {
 /* ====================================================================================
 	HELPERS
 ==================================================================================== */
-
-func chdir(t *testing.T, dir string) {
-	t.Helper()
-	orig, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(dir); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Chdir(orig) })
-}
 
 // fakeNode is a coordinator.NodeClient with function-field overrides.
 type fakeNode struct {
@@ -102,11 +83,8 @@ func (f *fakeNode) ForwardDelete(ctx context.Context, key string) error {
 	}
 	return nil
 }
-func (f *fakeNode) ReplicateEntry(context.Context, coordinator.LogEntry) error { return nil }
-func (f *fakeNode) Position(context.Context) (coordinator.Position, error) {
-	return coordinator.Position{}, nil
-}
-func (f *fakeNode) Replay(context.Context, coordinator.Position, func(coordinator.ReplayChunk) error) error {
+func (f *fakeNode) SendRaft(context.Context, []raft.Message) error { return nil }
+func (f *fakeNode) FetchSnapshot(context.Context, func(coordinator.SnapshotChunk) error) error {
 	return nil
 }
 
@@ -123,41 +101,47 @@ func blockUntilDone(ctx context.Context) error {
 
 var defaultTimeouts = StoreTimeouts{Get: 2 * time.Second, Put: 2 * time.Second, Delete: 2 * time.Second}
 
-// newSingleShard builds a coordinator for a node that holds exactly one shard.
-func newSingleShard(
-	engine *storageengine.StorageEngine, router *coordinator.ShardRouter, leaderClient coordinator.NodeClient,
-	minKey, maxKey string, isLeader bool, followers []coordinator.NodeClient,
-) *coordinator.Coordinator {
-	return coordinator.NewCoordinator(router, coordinator.NewShard(coordinator.ShardConfig{
-		ID: "s1", MinKey: minKey, MaxKey: maxKey, IsLeader: isLeader,
-		Engine: engine, LeaderClient: leaderClient, Followers: followers,
-	}))
+// runShard starts a node with one shard, [minKey, maxKey), and no other nodes.
+func runShard(dir, maxKey string, remote []coordinator.ShardNodeConfig) (*coordinator.Coordinator, error) {
+	engine, err := storageengine.OpenStorageEngine(filepath.Join(dir, "s1"), 64<<20, 64<<20, 4096, 10)
+	if err != nil {
+		return nil, err
+	}
+	s, err := coordinator.NewShard(coordinator.ShardConfig{ID: "s1", MaxKey: maxKey, NodeID: "n0",
+		Engine: engine, RaftDir: filepath.Join(dir, "s1", "raft"), Tick: 5 * time.Millisecond})
+	if err != nil {
+		return nil, err
+	}
+	c := coordinator.NewCoordinator(coordinator.NewShardRouter(remote), s)
+	c.Start()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return c, c.WaitReady(ctx)
 }
 
 type srvOpts struct {
-	minKey, maxKey string
-	isLeader       bool
-	leaderClient   coordinator.NodeClient
-	remote         []coordinator.ShardNodeConfig
-	timeouts       *StoreTimeouts
+	remote   coordinator.NodeClient // holds the keys from "m" on
+	timeouts *StoreTimeouts
 }
 
-// newServer builds a StoreController over a real engine in a fresh temp dir.
+// newServer builds a StoreController over a real node in a fresh temp dir.
 func newServer(t *testing.T, o srvOpts) http.Handler {
 	t.Helper()
-	chdir(t, t.TempDir())
-	engine, err := storageengine.OpenStorageEngine("data", 64<<20, 64<<20, 4096, 10)
+	maxKey, remote := "", []coordinator.ShardNodeConfig(nil)
+	if o.remote != nil {
+		maxKey, remote = "m", []coordinator.ShardNodeConfig{{MinKey: "m", Leader: o.remote}}
+	}
+	c, err := runShard(t.TempDir(), maxKey, remote)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(engine.Close)
-	coord := newSingleShard(engine, coordinator.NewShardRouter(o.remote), o.leaderClient, o.minKey, o.maxKey, o.isLeader, nil)
+	t.Cleanup(c.Close)
 	to := defaultTimeouts
 	if o.timeouts != nil {
 		to = *o.timeouts
 	}
 	mux := http.NewServeMux()
-	NewStoreController(coord, to).RegisterRoutes(mux)
+	NewStoreController(c, to).RegisterRoutes(mux)
 	return mux
 }
 
@@ -192,7 +176,7 @@ func wantStatus(t *testing.T, rec *httptest.ResponseRecorder, want int, what str
 ==================================================================================== */
 
 func TestHTTP_PutGetDelete_RoundTrip(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 
 	wantStatus(t, do(t, h, "POST", "/kv", putJSON("name", "alice")), 200, "POST")
 
@@ -220,7 +204,7 @@ func TestHTTP_PutGetDelete_RoundTrip(t *testing.T) {
 }
 
 func TestHTTP_ValueRoundTrip_Odd(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	cases := map[string]string{
 		"empty":   "",
 		"unicode": "héllo 世界 🚀",
@@ -253,7 +237,7 @@ func trunc(s string) string {
 // A key containing '/' can be written via the JSON body and read back with
 // the slash percent-encoded in the path.
 func TestHTTP_KeyWithSlash_EscapedInPath(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	wantStatus(t, do(t, h, "POST", "/kv", putJSON("a/b", "v")), 200, "POST")
 	rec := do(t, h, "GET", "/kv/a%2Fb", "")
 	wantStatus(t, rec, 200, "GET /kv/a%2Fb")
@@ -267,7 +251,7 @@ func TestHTTP_KeyWithSlash_EscapedInPath(t *testing.T) {
 }
 
 func TestHTTP_Put_BadRequest(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	cases := map[string]string{
 		"malformed JSON":   `{"key": "a", "value": `,
 		"not JSON":         `key=a&value=b`,
@@ -293,7 +277,7 @@ func TestHTTP_Put_BadRequest(t *testing.T) {
 }
 
 func TestHTTP_Routes_MethodAndPath(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	cases := []struct {
 		method, path string
 		want         int
@@ -312,12 +296,12 @@ func TestHTTP_Routes_MethodAndPath(t *testing.T) {
 }
 
 func TestHTTP_Get_Missing_404(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	wantStatus(t, do(t, h, "GET", "/kv/nope", ""), 404, "GET missing")
 }
 
 func TestHTTP_Delete_Missing_404(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	rec := do(t, h, "DELETE", "/kv/never-written", "")
 	if rec.Code != 404 {
 		t.Fatalf("BUG B-7 (deleting a missing key succeeds): got status %d, want 404", rec.Code)
@@ -328,38 +312,23 @@ func TestHTTP_Delete_Missing_404(t *testing.T) {
 	Follower / remote paths
 ==================================================================================== */
 
-func TestHTTP_Follower_ProxiesWritesToLeader(t *testing.T) {
+func TestHTTP_ForwardsWritesToLeader(t *testing.T) {
 	var gotPut, gotDel string
 	leader := &fakeNode{
 		put:    func(_ context.Context, k string, v []byte) error { gotPut = k + "=" + string(v); return nil },
 		delete: func(_ context.Context, k string) error { gotDel = k; return nil },
 	}
-	h := newServer(t, srvOpts{isLeader: false, leaderClient: leader})
-	wantStatus(t, do(t, h, "POST", "/kv", putJSON("k", "v")), 200, "POST via follower")
-	wantStatus(t, do(t, h, "DELETE", "/kv/k", ""), 200, "DELETE via follower")
-	if gotPut != "k=v" || gotDel != "k" {
-		t.Fatalf("leader saw put %q delete %q, want k=v and k", gotPut, gotDel)
+	h := newServer(t, srvOpts{remote: leader})
+	wantStatus(t, do(t, h, "POST", "/kv", putJSON("z", "v")), 200, "POST")
+	wantStatus(t, do(t, h, "DELETE", "/kv/z", ""), 200, "DELETE")
+	if gotPut != "z=v" || gotDel != "z" {
+		t.Fatalf("leader saw put %q delete %q, want z=v and z", gotPut, gotDel)
 	}
 }
 
-func TestHTTP_Follower_ProxiedDeleteNotFound_404(t *testing.T) {
-	leader := &fakeNode{delete: func(context.Context, string) error { return coordinator.ErrNotFound }}
-	h := newServer(t, srvOpts{isLeader: false, leaderClient: leader})
-	wantStatus(t, do(t, h, "DELETE", "/kv/k", ""), 404, "DELETE via follower, leader says not found")
-}
-
-func TestHTTP_Follower_NoLeader_ReadOnlyIsNot500(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: false})
-	for _, r := range []struct{ method, path, body string }{
-		{"POST", "/kv", putJSON("k", "v")},
-		{"DELETE", "/kv/k", ""},
-	} {
-		rec := do(t, h, r.method, r.path, r.body)
-		if rec.Code < 400 || rec.Code >= 500 {
-			t.Errorf("BUG B-8 (read-only error is reported as a server error): %s %s got status %d, "+
-				"want a 4xx such as 403 (ErrReadOnly is a client-side condition)", r.method, r.path, rec.Code)
-		}
-	}
+func TestHTTP_ForwardedDeleteNotFound_404(t *testing.T) {
+	h := newServer(t, srvOpts{remote: &fakeNode{delete: func(context.Context, string) error { return coordinator.ErrNotFound }}})
+	wantStatus(t, do(t, h, "DELETE", "/kv/z", ""), 404, "DELETE, leader says not found")
 }
 
 func TestHTTP_Remote_GetFoundAndNotFound(t *testing.T) {
@@ -369,8 +338,7 @@ func TestHTTP_Remote_GetFoundAndNotFound(t *testing.T) {
 		}
 		return nil, false, nil
 	}}
-	h := newServer(t, srvOpts{isLeader: true, minKey: "", maxKey: "m",
-		remote: []coordinator.ShardNodeConfig{{MinKey: "m", MaxKey: "", Leader: remote}}})
+	h := newServer(t, srvOpts{remote: remote})
 
 	rec := do(t, h, "GET", "/kv/zz-present", "")
 	wantStatus(t, rec, 200, "remote GET present")
@@ -389,8 +357,7 @@ func TestHTTP_Remote_ErrorIs500(t *testing.T) {
 		put:    func(context.Context, string, []byte) error { return boom },
 		delete: func(context.Context, string) error { return boom },
 	}
-	h := newServer(t, srvOpts{isLeader: true, minKey: "", maxKey: "m",
-		remote: []coordinator.ShardNodeConfig{{MinKey: "m", MaxKey: "", Leader: remote}}})
+	h := newServer(t, srvOpts{remote: remote})
 	wantStatus(t, do(t, h, "GET", "/kv/z", ""), 500, "remote GET error")
 	wantStatus(t, do(t, h, "POST", "/kv", putJSON("z", "v")), 500, "remote POST error")
 	wantStatus(t, do(t, h, "DELETE", "/kv/z", ""), 500, "remote DELETE error")
@@ -422,8 +389,7 @@ func blockingRemote(t *testing.T, to StoreTimeouts) (http.Handler, chan error) {
 			return err
 		},
 	}
-	h := newServer(t, srvOpts{isLeader: true, minKey: "", maxKey: "m", timeouts: &to,
-		remote: []coordinator.ShardNodeConfig{{MinKey: "m", MaxKey: "", Leader: remote}}})
+	h := newServer(t, srvOpts{remote: remote, timeouts: &to})
 	return h, ctxErr
 }
 
@@ -465,14 +431,12 @@ func TestHTTP_Timeouts_StatusIs504(t *testing.T) {
 	/metrics
 ==================================================================================== */
 
-// useMetricsEngine chdirs into the TestMain engine's directory and returns a
-// mux serving the KV routes over that engine plus /metrics.
+// useMetricsEngine returns a mux serving the KV routes of the TestMain node plus
+// /metrics.
 func useMetricsEngine(t *testing.T) http.Handler {
 	t.Helper()
-	chdir(t, metricsDir)
-	coord := newSingleShard(metricsEngine, coordinator.NewShardRouter(nil), nil, "", "", true, nil)
 	mux := http.NewServeMux()
-	NewStoreController(coord, defaultTimeouts).RegisterRoutes(mux)
+	NewStoreController(metricsNode, defaultTimeouts).RegisterRoutes(mux)
 	metricsCtrl.RegisterRoutes(mux)
 	return mux
 }
@@ -594,7 +558,7 @@ func TestMetrics_KeysTotal_DeleteMissingUnchanged(t *testing.T) {
 }
 
 func TestHTTP_Put_TooLarge(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	for name, size := range map[string]int{"value over the entry limit": coordinator.MaxEntryBytes, "body over the body limit": maxBodyBytes} {
 		body := `{"key":"k","value":"` + strings.Repeat("v", size) + `"}`
 		w := httptest.NewRecorder()
@@ -606,21 +570,24 @@ func TestHTTP_Put_TooLarge(t *testing.T) {
 }
 
 func TestHTTP_UnavailableIs503(t *testing.T) {
-	for _, e := range []error{coordinator.ErrUnavailable, coordinator.ErrRecovering} {
-		leader := &fakeNode{
+	for _, e := range []error{coordinator.ErrUnavailable, coordinator.ErrRecovering, coordinator.ErrBusy, coordinator.ErrUncertain} {
+		h := newServer(t, srvOpts{remote: &fakeNode{
 			put:    func(context.Context, string, []byte) error { return e },
 			delete: func(context.Context, string) error { return e },
+		}})
+		rec := do(t, h, "POST", "/kv", putJSON("z", "v"))
+		wantStatus(t, rec, 503, "POST")
+		if !strings.Contains(rec.Body.String(), e.Error()) {
+			t.Errorf("the response %q does not say %q", rec.Body, e)
 		}
-		h := newServer(t, srvOpts{leaderClient: leader})
-		wantStatus(t, do(t, h, "POST", "/kv", putJSON("k", "v")), 503, "POST")
-		wantStatus(t, do(t, h, "DELETE", "/kv/k", ""), 503, "DELETE")
+		wantStatus(t, do(t, h, "DELETE", "/kv/z", ""), 503, "DELETE")
 	}
 }
 
 type fakeReplication struct{}
 
-func (fakeReplication) ReplicationStatus() []coordinator.ShardStatus {
-	return []coordinator.ShardStatus{{ShardID: "s1", Ready: true, Lag: 2, Pending: map[string]int{"n1": 5}}}
+func (fakeReplication) Status() []coordinator.ShardStatus {
+	return []coordinator.ShardStatus{{ShardID: "s1", Ready: true, Lag: 2, Pending: map[string]uint64{"n1": 5}}}
 }
 
 func TestMetrics_Replication(t *testing.T) {
@@ -657,7 +624,7 @@ func TestMetrics_SizesAndDiskUsage(t *testing.T) {
 }
 
 func TestHTTP_BinaryValues(t *testing.T) {
-	h := newServer(t, srvOpts{isLeader: true})
+	h := newServer(t, srvOpts{})
 	value := "\x00\xff\xfe\r\n\x80 end"
 	wantStatus(t, do(t, h, "PUT", "/kv/bin", value), 200, "PUT")
 
@@ -685,7 +652,7 @@ type readyStub struct {
 	ready bool
 }
 
-func (s readyStub) ReplicationStatus() []coordinator.ShardStatus {
+func (s readyStub) Status() []coordinator.ShardStatus {
 	return []coordinator.ShardStatus{{ShardID: "a", Ready: true}, {ShardID: "b", Ready: s.ready}}
 }
 

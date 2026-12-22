@@ -9,88 +9,120 @@ import (
 	"sync/atomic"
 	"time"
 
+	"kvstore/pkg/kvstore/raft"
 	storageengine "kvstore/pkg/kvstore/storageEngine"
 )
 
+// writePatience is how long a write waits for a node that can take it. Electing a
+// new leader takes one to two seconds.
+const writePatience = 5 * time.Second
+
+// answerPatience is how long a write that was passed on may take once the shard has
+// another leader. The old one can still answer then, unless it hangs.
+const answerPatience = time.Second
+
 // ShardConfig describes this node's copy of one shard.
 type ShardConfig struct {
-	ID       string
-	MinKey   string // inclusive; "" means no lower bound
-	MaxKey   string // exclusive; "" means no upper bound
-	IsLeader bool
+	ID     string
+	MinKey string // inclusive; "" means no lower bound
+	MaxKey string // exclusive; "" means no upper bound
 
-	LeaderID string // node ID of the shard's leader; "" accepts replication from any node
+	NodeID    string
+	Peers     map[string]NodeClient // the other nodes of the shard, by ID
+	Preferred string                // the node that leads the shard when it can
 
-	Engine       *storageengine.StorageEngine // holds only this shard's data
-	LeaderClient NodeClient                   // the shard's leader; set only on followers
-	Followers    []NodeClient                 // the shard's followers; set only on the leader
-	FollowerIDs  []string                     // their node IDs, for metrics and logs
+	Engine  *storageengine.StorageEngine // holds only this shard's data
+	RaftDir string                       // where to keep the Raft log
+
+	Tick     time.Duration // the unit of Raft's timeouts; 0 means the default
+	LogBytes int64         // how large the Raft log may get; 0 means the default
 }
 
-// Shard is this node's copy of one shard: its data, its role and its peers.
+// Shard is this node's copy of one shard. The nodes of a shard form a Raft group:
+// they elect a leader, and a write is done once a majority of them has it on disk.
 // A node in several shards has one Shard for each, and they share no state.
 type Shard struct {
-	id       string
-	minKey   string
-	maxKey   string
-	isLeader bool
-	leaderID string
+	id     string
+	minKey string
+	maxKey string
+	nodeID string
+	peers  map[string]NodeClient
+	engine *storageengine.StorageEngine
+	log    *slog.Logger
+	group  *group // runs Raft
 
-	engine       *storageengine.StorageEngine
-	leaderClient NodeClient
-	followers    []NodeClient
-	replicators  []*replicator // one per follower
-	log          *slog.Logger
+	ready atomic.Bool // the data is recent enough to serve reads
 
-	writeMu    sync.Mutex                    // keeps the engine and the replication queues in the same order
-	recovering bool                          // local data is being replaced; guarded by writeMu
-	snapshot   *storageengine.SnapshotWriter // a copy being received; guarded by writeMu
-
-	leaderSeq   atomic.Uint64  // newest sequence number seen from the leader, for metrics
-	waiting     atomic.Bool    // client requests are refused until the data is usable
-	recoverMu   sync.Mutex     // held during a recovery, so only one runs at a time
-	lastChecked Position       // at the previous recovery check; guarded by recoverMu
-	catchingUp  atomic.Bool    // a recovery started by catchUpLater is running
-	checkDelay  time.Duration  // see followerCheckDelay
-	bg          sync.WaitGroup // background goroutines that use the engine
+	mu      sync.Mutex
+	leader  string        // the shard's leader, or "" if none is known
+	changed chan struct{} // closed when leader changes
+	stats   ShardStatus
 
 	ctx   context.Context // ends when the shard closes
 	close context.CancelFunc
+	bg    sync.WaitGroup // background goroutines
 }
 
-// NewShard builds this node's copy of a shard.
-func NewShard(cfg ShardConfig) *Shard {
+// ShardStatus describes this node's copy of a shard.
+type ShardStatus struct {
+	ShardID       string
+	Ready         bool   // serves reads
+	Leader        string // "" if none is known
+	IsLeader      bool   // this node leads the shard
+	Term          uint64
+	LeaderChanges uint64 // since this node started
+
+	// Lag is how many committed writes this copy lacks, as far as this node knows.
+	Lag uint64
+	// Pending is, on the leader, how many writes each other node still lacks.
+	Pending map[string]uint64
+}
+
+// NewShard opens this node's copy of a shard. It does nothing until Start.
+func NewShard(cfg ShardConfig) (*Shard, error) {
 	s := &Shard{
-		id:           cfg.ID,
-		minKey:       cfg.MinKey,
-		maxKey:       cfg.MaxKey,
-		isLeader:     cfg.IsLeader,
-		leaderID:     cfg.LeaderID,
-		engine:       cfg.Engine,
-		leaderClient: cfg.LeaderClient,
-		checkDelay:   followerCheckDelay,
-		log:          slog.With("shard", cfg.ID),
-		followers:    cfg.Followers,
+		id:      cfg.ID,
+		minKey:  cfg.MinKey,
+		maxKey:  cfg.MaxKey,
+		nodeID:  cfg.NodeID,
+		peers:   cfg.Peers,
+		engine:  cfg.Engine,
+		log:     slog.With("shard", cfg.ID),
+		changed: make(chan struct{}),
+		stats:   ShardStatus{ShardID: cfg.ID},
 	}
 	s.ctx, s.close = context.WithCancel(context.Background())
-	for i, f := range cfg.Followers {
-		id := fmt.Sprint(i)
-		if i < len(cfg.FollowerIDs) {
-			id = cfg.FollowerIDs[i]
-		}
-		s.replicators = append(s.replicators, newReplicator(s.ctx, s.id, id, f))
+	g, err := newGroup(s, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("shard %s: %w", cfg.ID, err)
 	}
-	return s
+	s.group = g
+	return s, nil
 }
 
-// Close stops replication and recovery and closes the engine. Entries still queued
-// for followers are not sent. The shard must not be used afterwards.
+// Start joins the shard's group. This node's gRPC server must already be running.
+func (s *Shard) Start() { s.group.start() }
+
+// Close leaves the group and closes the engine. The shard must not be used
+// afterwards.
 func (s *Shard) Close() {
-	s.writeMu.Lock() // so catchUpLater cannot start anything after this
 	s.close()
-	s.writeMu.Unlock()
 	s.bg.Wait()
 	s.engine.Close()
+	s.group.storage.Close()
+}
+
+// Ready reports whether this node serves reads of the shard. A new or damaged node
+// first has to get the data, and any other to catch up.
+func (s *Shard) Ready() bool { return s.ready.Load() }
+
+// Status describes this node's copy of the shard. It can be a moment old.
+func (s *Shard) Status() ShardStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.stats
+	st.Leader, st.IsLeader, st.Ready = s.leader, s.leader == s.nodeID, s.ready.Load()
+	return st
 }
 
 // ownsKey reports whether key falls in this shard's range [minKey, maxKey).
@@ -103,9 +135,9 @@ func inRange(key, minKey, maxKey string) bool {
 	return key >= minKey && (maxKey == "" || key < maxKey)
 }
 
-// Get reads a key from this node's copy, whether it leads the shard or follows it.
+// Get reads a key from this node's copy, which can lag behind the leader's.
 func (s *Shard) Get(key string) ([]byte, error) {
-	if s.waiting.Load() {
+	if !s.ready.Load() {
 		return nil, ErrRecovering
 	}
 	value, err := s.engine.Get(key)
@@ -115,124 +147,139 @@ func (s *Shard) Get(key string) ([]byte, error) {
 	return value, err
 }
 
-// Put writes a key. The leader applies it locally and replicates it
-// asynchronously; a follower proxies it to the leader.
-func (s *Shard) Put(ctx context.Context, key string, value []byte) error {
-	if !s.isLeader {
-		if s.leaderClient == nil {
-			return ErrReadOnly
+// readers returns the other nodes of the shard, the leader first.
+func (s *Shard) readers() []NodeClient {
+	leader, _ := s.currentLeader()
+	var out []NodeClient
+	if n := s.peers[leader]; n != nil {
+		out = append(out, n)
+	}
+	for id, n := range s.peers {
+		if id != leader {
+			out = append(out, n)
 		}
-		return s.leaderClient.ForwardPut(ctx, key, value)
 	}
-	if s.waiting.Load() {
-		return ErrRecovering
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	if err := s.engine.Put(key, value); err != nil {
-		return err
-	}
-	s.replicate(LogEntry{
-		Term:      s.engine.Term(),
-		SeqNum:    s.engine.LastSeq(),
-		Operation: "PUT",
-		Key:       key,
-		Value:     value,
-	})
-	return nil
+	return out
 }
 
-// Delete removes a key, following the same path as Put.
-func (s *Shard) Delete(ctx context.Context, key string) error {
-	if !s.isLeader {
-		if s.leaderClient == nil {
-			return ErrReadOnly
-		}
-		return s.leaderClient.ForwardDelete(ctx, key)
-	}
-	if s.waiting.Load() {
-		return ErrRecovering
-	}
-
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	err := s.engine.Delete(key)
-	if errors.Is(err, storageengine.ErrKeyNotFound) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	s.replicate(LogEntry{
-		Term:      s.engine.Term(),
-		SeqNum:    s.engine.LastSeq(),
-		Operation: "DELETE",
-		Key:       key,
-	})
-	return nil
+func (s *Shard) currentLeader() (id string, changed <-chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.leader, s.changed
 }
 
-// ReplicateEntry applies an inbound replication entry from the leader directly
-// to the storage engine, under the leader's sequence number. It bypasses the
-// isLeader guard — this path is only reachable via the gRPC ReplicateEntry RPC,
-// not from client-facing requests.
-//
-// An entry this shard already has is skipped and reported as applied, because the
-// leader sends an entry again when it did not see the reply. An entry that does
-// not directly follow the last one, or has another term, is refused, and the shard starts catching up
-// with its leader in the background. The leader keeps retrying meanwhile.
-func (s *Shard) ReplicateEntry(entry LogEntry) error {
-	en, err := entry.toEngine()
-	if err != nil {
-		return err
+func (s *Shard) setLeader(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == s.leader {
+		return
 	}
-	if s.isLeader {
-		return fmt.Errorf("%w: this node does", ErrNotLeader)
+	s.leader = id
+	if id != "" {
+		s.stats.LeaderChanges++
+		s.log.Info("the shard has a new leader", "leader", id, "term", s.group.raft.Term())
+	} else {
+		s.log.Warn("the shard has no leader")
 	}
-	if !s.ownsKey(entry.Key) {
-		return fmt.Errorf("%w: %q", ErrWrongShard, entry.Key)
-	}
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
 
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	s.leaderSeq.Store(max(s.leaderSeq.Load(), entry.SeqNum))
-	if s.recovering {
-		return ErrRecovering
+// write has the leader of the shard carry out a write, wherever that is. forward
+// passes the write on to a node.
+func (s *Shard) write(ctx context.Context, w write) error {
+	return retryWrite(ctx, func() (error, <-chan struct{}) {
+		leader, changed := s.currentLeader()
+		switch leader {
+		case "":
+			return ErrNotLeader, changed
+		case s.nodeID:
+			return s.group.propose(ctx, w.command()), changed
+		}
+		return s.passOn(ctx, w, leader, changed), changed
+	})
+}
+
+// passOn sends a write to the leader and waits for the answer, but not much longer
+// than that node leads the shard.
+func (s *Shard) passOn(ctx context.Context, w write, leader string, changed <-chan struct{}) error {
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-callCtx.Done():
+			return
+		case <-changed:
+		}
+		select {
+		case <-callCtx.Done():
+		case <-time.After(answerPatience):
+			cancel()
+		}
+	}()
+	err := w.forward(callCtx, s.peers[leader])
+	if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: %s stopped answering", ErrUncertain, leader)
 	}
-	if term := s.engine.Term(); entry.Term != term {
-		s.catchUpLater()
-		return fmt.Errorf("%w: got term %q, have %q", ErrOutOfSync, entry.Term, term)
+	return err
+}
+
+// writeHere carries out a write if this node leads the shard. It never passes the
+// write on, so nodes that disagree about the leader cannot send it in circles.
+func (s *Shard) writeHere(ctx context.Context, w write) error {
+	return s.group.propose(ctx, w.command())
+}
+
+// retryWrite calls try until the write is done, has failed, or may have been done.
+// Between two calls it waits a moment, or until the channel that try returned is
+// closed.
+func retryWrite(ctx context.Context, try func() (error, <-chan struct{})) error {
+	patience := time.NewTimer(writePatience)
+	defer patience.Stop()
+	for {
+		err, changed := try()
+		if !notDone(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			// Unlike most writes that run out of time, this one was certainly not done.
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		case <-patience.C:
+			return fmt.Errorf("%w: %w", ErrUnavailable, err)
+		case <-changed:
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	last := s.engine.LastSeq()
-	if entry.SeqNum <= last {
+}
+
+// write is a PUT or DELETE.
+type write struct {
+	op    byte
+	key   string
+	value []byte
+}
+
+func (w write) command() []byte { return encodeCommand(w.op, w.key, w.value) }
+
+func (w write) forward(ctx context.Context, to NodeClient) error {
+	if w.op == opDelete {
+		return to.ForwardDelete(ctx, w.key)
+	}
+	return to.ForwardPut(ctx, w.key, w.value)
+}
+
+// LastSeq returns the log index of the newest write in this node's copy.
+func (s *Shard) LastSeq() uint64 { return s.engine.LastSeq() }
+
+// ReceiveRaft takes messages from the other nodes of the shard.
+func (s *Shard) ReceiveRaft(ctx context.Context, ms []raft.Message) error {
+	select {
+	case s.group.inbox <- ms:
 		return nil
-	}
-	if entry.SeqNum > last+1 {
-		s.catchUpLater()
-		return fmt.Errorf("%w: got seq %d after %d", ErrOutOfSync, entry.SeqNum, last)
-	}
-	return s.engine.Apply([]storageengine.Entry{en})
-}
-
-// CheckLeader returns ErrNotLeader unless nodeID leads this shard.
-func (s *Shard) CheckLeader(nodeID string) error {
-	if s.leaderID != "" && nodeID != s.leaderID {
-		return fmt.Errorf("%w: %q sent it, %q leads", ErrNotLeader, nodeID, s.leaderID)
-	}
-	return nil
-}
-
-// GetSeqNum returns the sequence number of the newest write in this shard's
-// engine. It survives restarts.
-func (s *Shard) GetSeqNum() uint64 {
-	return s.engine.LastSeq()
-}
-
-// replicate queues an entry for every follower. It does not wait for them.
-// Callers hold writeMu.
-func (s *Shard) replicate(entry LogEntry) {
-	for _, r := range s.replicators {
-		r.enqueue(entry)
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return ErrUnavailable
 	}
 }

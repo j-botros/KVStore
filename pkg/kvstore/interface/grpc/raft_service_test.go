@@ -2,7 +2,6 @@ package grpc
 
 import (
 	"context"
-	"net"
 	"reflect"
 	"testing"
 
@@ -12,7 +11,6 @@ import (
 	ggrpc "google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -27,21 +25,12 @@ func TestGRPC_RaftMessages(t *testing.T) {
 	var gotShard string
 	var got []raft.Message
 	var fail error
-	lis := bufconn.Listen(1 << 20)
-	s := ggrpc.NewServer(ServerOptions()...)
-	RegisterRaftServer(s, raftReceiver(func(shardID string, ms []raft.Message) error {
-		gotShard, got = shardID, ms
-		return fail
-	}))
-	go s.Serve(lis)
-	t.Cleanup(s.Stop)
-	conn, err := ggrpc.NewClient("passthrough:///bufnet",
-		append(DialOptions(), ggrpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }))...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { conn.Close() })
-	a := (&NodeClientAdapter{conn: conn}).ForShard("s2")
+	a := serve(t, func(s *ggrpc.Server) {
+		RegisterRaftServer(s, raftReceiver(func(shardID string, ms []raft.Message) error {
+			gotShard, got = shardID, ms
+			return fail
+		}))
+	}).ForShard("s2")
 
 	// The largest entry must fit, or it would block everything after it.
 	want := []raft.Message{
@@ -59,7 +48,7 @@ func TestGRPC_RaftMessages(t *testing.T) {
 	if err := a.SendRaft(ctxT(t), want[:1]); status.Code(err) != codes.Unavailable {
 		t.Errorf("SendRaft = %v, want the receiver's error", err)
 	}
-	err = conn.Invoke(ctxT(t), raftStepMethod, wrapperspb.Bytes([]byte("junk")), new(emptypb.Empty))
+	err := a.conn.Invoke(ctxT(t), raftStepMethod, wrapperspb.Bytes([]byte("junk")), new(emptypb.Empty))
 	if status.Code(err) != codes.InvalidArgument {
 		t.Errorf("malformed message = %v, want InvalidArgument", err)
 	}
