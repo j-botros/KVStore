@@ -23,6 +23,7 @@ import (
 // must be bound to a shard with ForShard. Forwarding RPCs need no shard: the
 // receiver finds it from the key.
 type NodeClientAdapter struct {
+	conn    grpc.ClientConnInterface
 	client  KVStoreClient
 	selfID  string // ID of this node, sent along with replicated entries
 	shardID string
@@ -37,7 +38,7 @@ func NewNodeClientAdapter(selfID, addr string) (*NodeClientAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &NodeClientAdapter{client: NewKVStoreClient(conn), selfID: selfID}, nil
+	return &NodeClientAdapter{conn: conn, client: NewKVStoreClient(conn), selfID: selfID}, nil
 }
 
 // maxMessageBytes fits the largest entry on top of an almost full replay batch.
@@ -75,7 +76,7 @@ func ServerOptions() []grpc.ServerOption {
 
 // ForShard returns an adapter for one shard that shares this one's connection.
 func (a *NodeClientAdapter) ForShard(shardID string) *NodeClientAdapter {
-	return &NodeClientAdapter{client: a.client, selfID: a.selfID, shardID: shardID}
+	return &NodeClientAdapter{conn: a.conn, client: a.client, selfID: a.selfID, shardID: shardID}
 }
 
 func (a *NodeClientAdapter) ForwardGet(ctx context.Context, key string) ([]byte, bool, error) {
