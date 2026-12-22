@@ -58,7 +58,7 @@ Bug numbers (B-n) match the tags in the test suites.
 ## 9. Raft core — `feature/9-raft-core`
 Raft is written from scratch in `pkg/kvstore/raft`. A write is confirmed once a majority
 of the shard's nodes has it.
-- [ ] 9.1 Consensus state machine: elections, log replication, snapshots, leadership transfer
+- [x] 9.1 Consensus state machine: elections, log replication, snapshots, leadership transfer
 - [ ] 9.2 Simulator that checks Raft's guarantees under random failures
 
 ## 10. Raft storage — `feature/10-raft-storage`
