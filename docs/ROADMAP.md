@@ -62,7 +62,7 @@ of the shard's nodes has it.
 - [x] 9.2 Simulator that checks Raft's guarantees under random failures
 
 ## 10. Raft storage — `feature/10-raft-storage`
-- [ ] 10.1 Durable Raft log in segment files
+- [x] 10.1 Durable Raft log in segment files
 - [ ] 10.2 The engine can apply entries without its own sync, because the Raft log has them
 
 ## 11. Shards on Raft — `feature/11-raft-shards`
