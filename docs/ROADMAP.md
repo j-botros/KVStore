@@ -59,7 +59,7 @@ Bug numbers (B-n) match the tags in the test suites.
 Raft is written from scratch in `pkg/kvstore/raft`. A write is confirmed once a majority
 of the shard's nodes has it.
 - [x] 9.1 Consensus state machine: elections, log replication, snapshots, leadership transfer
-- [ ] 9.2 Simulator that checks Raft's guarantees under random failures
+- [x] 9.2 Simulator that checks Raft's guarantees under random failures
 
 ## 10. Raft storage — `feature/10-raft-storage`
 - [ ] 10.1 Durable Raft log in segment files
