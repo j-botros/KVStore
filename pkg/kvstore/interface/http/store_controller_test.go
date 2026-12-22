@@ -587,7 +587,7 @@ func TestHTTP_UnavailableIs503(t *testing.T) {
 type fakeReplication struct{}
 
 func (fakeReplication) Status() []coordinator.ShardStatus {
-	return []coordinator.ShardStatus{{ShardID: "s1", Ready: true, Lag: 2, Pending: map[string]uint64{"n1": 5}}}
+	return []coordinator.ShardStatus{{ShardID: "s1", Ready: true, IsLeader: true, Term: 7, LeaderChanges: 3, Lag: 2, Pending: map[string]uint64{"n1": 5}}}
 }
 
 func TestMetrics_Replication(t *testing.T) {
@@ -597,6 +597,9 @@ func TestMetrics_Replication(t *testing.T) {
 	promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
 	for _, want := range []string{
 		`kv_shard_ready{shard="s1"} 1`,
+		`kv_shard_leader{shard="s1"} 1`,
+		`kv_shard_term{shard="s1"} 7`,
+		`kv_shard_leader_changes_total{shard="s1"} 3`,
 		`kv_replication_lag_entries{shard="s1"} 2`,
 		`kv_replication_pending_entries{follower="n1",shard="s1"} 5`,
 	} {

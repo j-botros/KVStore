@@ -272,7 +272,7 @@ func (c *cluster) has(key, value string) {
 
 func TestCluster_WritesReachAllNodes(t *testing.T) {
 	c := newCluster(t, 3)
-	c.start(c.ids...)
+	c.form()
 	for _, id := range c.ids {
 		c.put(id, "via-"+id, id)
 	}

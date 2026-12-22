@@ -27,15 +27,24 @@ type replicationCollector struct{ source ReplicationSource }
 
 var (
 	shardReadyDesc = prometheus.NewDesc("kv_shard_ready",
-		"1 if this node serves client requests for the shard, 0 while it recovers.", []string{"shard"}, nil)
+		"1 if this node serves reads of the shard, 0 until it has caught up.", []string{"shard"}, nil)
+	shardLeaderDesc = prometheus.NewDesc("kv_shard_leader",
+		"1 if this node leads the shard. Summed over all nodes, 0 means that the shard has no leader.", []string{"shard"}, nil)
+	shardTermDesc = prometheus.NewDesc("kv_shard_term",
+		"The shard's Raft term, which rises with every election.", []string{"shard"}, nil)
+	leaderChangesDesc = prometheus.NewDesc("kv_shard_leader_changes_total",
+		"How often this node saw the shard get a leader.", []string{"shard"}, nil)
 	replicationLagDesc = prometheus.NewDesc("kv_replication_lag_entries",
-		"Writes this node's copy of the shard is behind the leader, as last seen by this node.", []string{"shard"}, nil)
+		"Confirmed writes that this node's copy of the shard lacks, as far as it knows.", []string{"shard"}, nil)
 	replicationPendingDesc = prometheus.NewDesc("kv_replication_pending_entries",
-		"Writes queued on the leader that the follower has not confirmed.", []string{"shard", "follower"}, nil)
+		"On the shard's leader: log entries that the follower has not confirmed.", []string{"shard", "follower"}, nil)
 )
 
 func (c replicationCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- shardReadyDesc
+	ch <- shardLeaderDesc
+	ch <- shardTermDesc
+	ch <- leaderChangesDesc
 	ch <- replicationLagDesc
 	ch <- replicationPendingDesc
 }
@@ -44,12 +53,17 @@ func (c replicationCollector) Collect(ch chan<- prometheus.Metric) {
 	gauge := func(d *prometheus.Desc, v float64, labels ...string) {
 		ch <- prometheus.MustNewConstMetric(d, prometheus.GaugeValue, v, labels...)
 	}
-	for _, s := range c.source.Status() {
-		ready := 0.0
-		if s.Ready {
-			ready = 1
+	is := func(b bool) float64 {
+		if b {
+			return 1
 		}
-		gauge(shardReadyDesc, ready, s.ShardID)
+		return 0
+	}
+	for _, s := range c.source.Status() {
+		gauge(shardReadyDesc, is(s.Ready), s.ShardID)
+		gauge(shardLeaderDesc, is(s.IsLeader), s.ShardID)
+		gauge(shardTermDesc, float64(s.Term), s.ShardID)
+		ch <- prometheus.MustNewConstMetric(leaderChangesDesc, prometheus.CounterValue, float64(s.LeaderChanges), s.ShardID)
 		gauge(replicationLagDesc, float64(s.Lag), s.ShardID)
 		for follower, n := range s.Pending {
 			gauge(replicationPendingDesc, float64(n), s.ShardID, follower)

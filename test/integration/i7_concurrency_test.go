@@ -8,8 +8,10 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -167,10 +169,8 @@ func TestI7_MetricsReflectActivity(t *testing.T) {
 	}
 }
 
-// TestSoak is opt-in (go test ... -run Soak). Several clients write and delete
-// their own keys through every node of T-single while followers are repeatedly
-// killed and restarted. At the end the leader must match the client model
-// exactly, and so must every follower after a final restart (recovery).
+// TestSoak runs clients against a cluster whose nodes crash and lose their disks, one at
+// a time. At the end, every node must hold exactly what was confirmed to the clients.
 // KVSTORE_SOAK_DURATION (e.g. "10m") sets the length; default 2m.
 func TestSoak(t *testing.T) {
 	if f := flag.Lookup("test.run"); f == nil || !strings.Contains(f.Value.String(), "Soak") {
@@ -190,11 +190,11 @@ func TestSoak(t *testing.T) {
 	c := newCluster(t, topoSingle(), o)
 	c.startAll()
 	c.settle("")
-	leader, n1, n2 := c.node("n0"), c.node("n1"), c.node("n2")
 
 	const clients, keysPerClient, soakOpsPerRound = 6, 200, 300
 	stop := make(chan struct{})
 	models := make([]map[string]string, clients)
+	var confirmed atomic.Int64
 	var wg sync.WaitGroup
 	errs := make(chan string, clients)
 	for ci := 0; ci < clients; ci++ {
@@ -205,6 +205,24 @@ func TestSoak(t *testing.T) {
 			model := map[string]string{}
 			defer func() { models[ci] = model }()
 			payload := strings.Repeat("p", 2048)
+
+			// A write that fails may still have been done, so it is repeated until it is
+			// confirmed. No one else writes this client's keys.
+			until := func(write func(n *node) (result, error), done ...int) bool {
+				start := time.Now()
+				for {
+					r, err := write(c.nodes[rng.Intn(len(c.nodes))])
+					if err == nil && slices.Contains(done, r.status) {
+						confirmed.Add(1)
+						return true
+					}
+					if time.Since(start) > 30*time.Second {
+						errs <- fmt.Sprintf("client %d: no write succeeded for 30s: %v err=%v", ci, r, err)
+						return false
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
 			for op := 0; ; op++ {
 				select {
 				case <-stop:
@@ -212,74 +230,57 @@ func TestSoak(t *testing.T) {
 				default:
 				}
 				key := fmt.Sprintf("soak%d-%03d", ci, rng.Intn(keysPerClient))
-				// Writes go to the leader: followers come and go, and a proxied
-				// write that fails while its node restarts has an unknown outcome.
 				if rng.Intn(6) == 0 {
-					r, err := leader.del(key)
-					if err != nil || (r.status != http.StatusOK && r.status != http.StatusNotFound) {
-						errs <- fmt.Sprintf("DELETE %q via leader: got %v err=%v", key, r, err)
+					if !until(func(n *node) (result, error) { return n.del(key) }, http.StatusOK, http.StatusNotFound) {
 						return
 					}
 					delete(model, key)
-					continue
-				}
-				val := fmt.Sprintf("op%d-%s", op, payload)
-				r, err := leader.put(key, val)
-				if err != nil || r.status != http.StatusOK {
-					errs <- fmt.Sprintf("PUT %q via leader: got %v err=%v, want 200", key, r, err)
-					return
-				}
-				model[key] = val
-				// Follower reads must never error (stale values are allowed mid-run).
-				f := c.nodes[1+rng.Intn(2)]
-				if f.running() {
-					if gr, err := f.get(key); err == nil && gr.status != http.StatusOK && gr.status != http.StatusNotFound {
-						errs <- fmt.Sprintf("GET %q on %s: got %v", key, f.id, gr)
+				} else {
+					val := fmt.Sprintf("op%d-%s", op, payload)
+					if !until(func(n *node) (result, error) { return n.put(key, val) }, http.StatusOK) {
 						return
 					}
+					model[key] = val
+				}
+				// Reads must not fail on a node that is up. They can return old values.
+				n := c.nodes[rng.Intn(len(c.nodes))]
+				if gr, err := n.get(key); err == nil && gr.status != http.StatusOK && gr.status != http.StatusNotFound {
+					errs <- fmt.Sprintf("GET %q on %s: got %v", key, n.id, gr)
+					return
 				}
 			}
 		}(ci)
 	}
 
-	// Chaos: alternately kill and restart a follower until the deadline.
+	// Chaos: crash one node after the other, and let each third one lose its disk.
 	deadline := time.Now().Add(dur)
-	for i := 0; time.Now().Before(deadline); i++ {
-		f := []*node{n1, n2}[i%2]
-		f.kill()
-		c.startNode(f)
-		// Let the follower serve under load before the next round: wait until the
-		// leader has acknowledged soakOpsPerRound more writes (progress-based, not
-		// a sleep), or the soak deadline passes. The follower must stay up.
-		base, err := leader.metric("kv_put_requests_total")
-		if err != nil {
-			t.Errorf("leader /metrics during soak: %v", err)
-			break // not Fatal: close(stop) below must still run
+	for i := 0; time.Now().Before(deadline) && !t.Failed(); i++ {
+		n := c.nodes[i%len(c.nodes)]
+		if i%2 == 0 {
+			n = c.currentLeader("shard-1")
 		}
-		if err := eventually(t, dur, func() error {
-			if !f.running() {
-				return nil // reported below
-			}
-			if time.Now().After(deadline) {
-				return nil
-			}
-			v, err := leader.metric("kv_put_requests_total")
-			if err != nil {
-				return err
-			}
-			if v-base < soakOpsPerRound {
-				return fmt.Errorf("leader acknowledged %v writes since %s restarted, want %d", v-base, f.id, soakOpsPerRound)
+		n.kill()
+		if i%3 == 2 {
+			c.wipe(n)
+		}
+		c.startNode(n)
+		if err := n.waitMember(time.Minute); err != nil {
+			t.Error(err)
+			break
+		}
+		base := confirmed.Load()
+		if err := eventually(t, time.Minute, func() error {
+			if got := confirmed.Load() - base; got < soakOpsPerRound && time.Now().Before(deadline) {
+				return fmt.Errorf("%d writes since %s restarted, want %d", got, n.id, soakOpsPerRound)
 			}
 			return nil
 		}); err != nil {
 			t.Errorf("soak stalled: %v", err)
 		}
-		if !f.running() {
-			t.Errorf("follower %s exited under soak load: %v", f.id, f.exitErr())
-			break
-		}
-		if _, err := f.metric("kv_put_requests_total"); err != nil {
-			t.Errorf("follower %s stopped serving during soak: %v", f.id, err)
+		for _, n := range c.nodes {
+			if !n.running() {
+				t.Errorf("%s exited under soak load: %v", n.id, n.exitErr())
+			}
 		}
 	}
 	close(stop)
@@ -291,18 +292,11 @@ func TestSoak(t *testing.T) {
 	if t.Failed() {
 		return
 	}
+	t.Logf("%d writes confirmed", confirmed.Load())
 
-	for ci, model := range models {
-		format := fmt.Sprintf("soak%d-%%03d", ci)
-		checkModel(t, "", leader, keysPerClient, format, model)
-	}
-	// Followers missed writes while down (replication is fire-and-forget); a
-	// final restart must bring each one to the leader's exact state.
-	for _, f := range []*node{n1, n2} {
-		c.restart(f)
+	for _, n := range c.nodes {
 		for ci, model := range models {
-			format := fmt.Sprintf("soak%d-%%03d", ci)
-			checkModel(t, bugB5, f, keysPerClient, format, model)
+			awaitModel(t, "", n, keysPerClient, fmt.Sprintf("soak%d-%%03d", ci), model)
 		}
 	}
 }

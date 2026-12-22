@@ -371,6 +371,22 @@ func (n *node) waitReady(timeout time.Duration) error {
 	}
 }
 
+// waitMember waits until the node is a full member of all its shards again. Only then
+// may another node fail.
+func (n *node) waitMember(timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		r, err := n.do(http.MethodGet, "/readyz", nil)
+		if err == nil && r.status == http.StatusOK {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s is not a full member after %v: %v err=%v", n.id, timeout, r, err)
+		}
+		time.Sleep(pollInterval)
+	}
+}
+
 // waitExit waits up to timeout for the current process to exit.
 func (n *node) waitExit(timeout time.Duration) bool {
 	n.mu.Lock()
@@ -703,6 +719,25 @@ func (c *cluster) startAll() {
 			c.t.Fatalf("harness: %v", err)
 		}
 	}
+}
+
+// currentLeader asks the running nodes which of them leads a shard, and waits until one
+// does.
+func (c *cluster) currentLeader(shard string) *node {
+	c.t.Helper()
+	var leader *node
+	if err := eventually(c.t, settleTimeout, func() error {
+		for _, n := range c.live() {
+			if v, err := n.metric(`kv_shard_leader{shard="` + shard + `"}`); err == nil && v == 1 {
+				leader = n
+				return nil
+			}
+		}
+		return fmt.Errorf("no node leads %s", shard)
+	}); err != nil {
+		c.t.Fatal(err)
+	}
+	return leader
 }
 
 // startNode starts (or restarts after a stop) one node and waits for readiness.
